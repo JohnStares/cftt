@@ -188,6 +188,11 @@ async def main(page: ft.Page):
         def remover(path):
             def _remove(e):
                 state.files.remove(path)
+                state.failed_files = [
+                    failed_path
+                    for failed_path in state.failed_files
+                    if failed_path != path
+                ]
                 refresh()
                 page.update()
             return _remove
@@ -196,8 +201,16 @@ async def main(page: ft.Page):
             if state.files:
                 file_list.controls = [
                     ft.ListTile(
-                        leading=ft.Icon(ft.Icons.INSERT_DRIVE_FILE),
-                        title=ft.Text(os.path.basename(p), max_lines=1, overflow=ft.TextOverflow.ELLIPSIS),
+                        leading=ft.Icon(
+                            ft.Icons.FOLDER
+                            if os.path.isdir(p)
+                            else ft.Icons.INSERT_DRIVE_FILE
+                        ),
+                        title=ft.Text(
+                            os.path.basename(os.path.normpath(p)) or p,
+                            max_lines=1,
+                            overflow=ft.TextOverflow.ELLIPSIS,
+                        ),
                         subtitle=ft.Text(p, size=11, max_lines=1, overflow=ft.TextOverflow.ELLIPSIS),
                         trailing=ft.IconButton(ft.Icons.DELETE, on_click=remover(p)),
                     )
@@ -210,13 +223,31 @@ async def main(page: ft.Page):
             send_btn.disabled = not state.files
 
         async def add_files(e):
+            picked = await ft.FilePicker().pick_files(allow_multiple=True)
+            if not picked:
+                return
             if state.failed_files:
                 state.files = list(state.failed_files)
                 state.failed_files.clear()
-            picked = await ft.FilePicker().pick_files(allow_multiple=True)
-            for f in picked or []:
-                if f.path and f.path not in state.files:
-                    state.files.append(f.path)
+            for f in picked:
+                if f.path:
+                    path = os.path.abspath(f.path)
+                    if path not in state.files:
+                        state.files.append(path)
+            refresh()
+            page.update()
+
+        async def add_directory(e):
+            directory = await ft.FilePicker().get_directory_path()
+            if not directory:
+                return
+            if state.failed_files:
+                state.files = list(state.failed_files)
+                state.failed_files.clear()
+
+            root = os.path.abspath(directory)
+            if root not in state.files:
+                state.files.append(root)
             refresh()
             page.update()
 
@@ -226,7 +257,14 @@ async def main(page: ft.Page):
             appbar=appbar("Select files"),
             horizontal_alignment=C,
             controls=[
-                ft.Button("Add files", icon=ft.Icons.ADD, on_click=add_files),
+                ft.Row(
+                    alignment=M,
+                    wrap=True,
+                    controls=[
+                        ft.Button("Add files", icon=ft.Icons.ADD, on_click=add_files),
+                        ft.Button("Add folder", icon=ft.Icons.FOLDER_OPEN, on_click=add_directory),
+                    ],
+                ),
                 file_list,
                 send_btn,
             ],

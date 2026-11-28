@@ -234,6 +234,8 @@ class CFTT:
 	CHUNK_SIZE = 128 * 1024
 	OK_STATUS = b"\x00"
 	ERROR_STATUS = b"\x01"
+	DIR = b"\x10"
+	FILE = b"\x11"
 
 	def __init__(self, **kwargs) -> None:
 		self.kwargs = kwargs
@@ -271,24 +273,13 @@ class CFTT:
 			sock.sendall(total_files.to_bytes(4, "big"))
 
 			for idx, file_path in enumerate(files_path):
-
-				f_size = os.path.getsize(file_path)
-				filename =  self._safe_filename(file_path)
-
-				header = self._prep_header(filename, f_size)
-
-				sock.sendall(len(header).to_bytes(4, "big"))
-				sock.sendall(header)
-
 				try:
-					with open(file_path, "rb") as f:
-						while chunk := f.read(self.CHUNK_SIZE):
-							sock.sendall(chunk)
-
-					data = self._recv_exact(sock, 1)
-
-					if data != self.OK_STATUS:
-						failed_files.append(file_path)
+					if self._is_dir(file_path):
+						self.entry_dir = os.path.basename(os.path.normpath(file_path))
+						self._send_dir(sock, file_path, failed_files)
+					else:
+						sock.sendall(self.FILE)
+						self._send(file_path, sock, failed_files)
 
 					sent += 1
 
@@ -301,7 +292,6 @@ class CFTT:
 
 		if on_failed_files is not None and len(failed_files) > 0:
 			on_failed_files(failed_files)
-
 
 	def receive(self, **kwargs):
 		"""
@@ -334,27 +324,28 @@ class CFTT:
 					on_start()
 					files_len = int.from_bytes(self._recv_exact(conn, 4), "big")
 
-					for _ in range(files_len):
-						header_len = int.from_bytes(self._recv_exact(conn, 4), "big")
+					try:
 
-						header = self._recv_exact(conn, header_len).decode("utf-8")
+						for _ in range(files_len):
+							dir_or_file = self._recv_exact(conn, 1)
 
-						filename, size = self._parse_header(header)
+							if dir_or_file == self.DIR:
+								self._dir_recv(conn, dest)
+							else:
+								self._receive(conn, dest)
 
-						try:
-							self._recv_file(conn, size, filename, dest)
-							conn.sendall(self.OK_STATUS)
+							# conn.sendall(self.OK_STATUS)
 
 							received += 1
 
 							if on_progress:
 								on_progress(received, files_len)
 
-						except (OSError, PermissionError, ConnectionError):
-							# Notify the sender that a file failed so they keep
-							# record of it and maybe try resending the failed file(s) again
-							conn.sendall(self.ERROR_STATUS)
-							return
+					except (OSError, PermissionError, ConnectionError) as e:
+						# Notify the sender that a file failed so they keep
+						# record of it and maybe try resending the failed file(s) again
+						conn.sendall(self.ERROR_STATUS)
+						return
 
 			except socket.timeout:
 				# This closes the socket if sock.accept() stays longer than 20s
@@ -364,12 +355,84 @@ class CFTT:
 				# This will be logged
 				return
 
-
 	def stop(self):
 		"""A shortcut on DiscoveryChannel().stop() method"""
 		self.channel.stop()
 
-	def _prep_header(self, filename: str, size: int) -> bytes:
+	def _send_dir(self, sock: socket.socket, path: str, failed_files: list[str]):
+		"""Recursively loop through directories to send only files"""
+		item_len = self._dir_item_len(path)
+
+		sock.sendall(self.DIR)
+		sock.sendall(item_len.to_bytes(4, "big"))
+
+		for entry in os.scandir(path):
+			if entry.is_dir():
+				self._send_dir(sock, entry.path, failed_files)
+			else:
+				sock.sendall(self.FILE)
+				self._send(entry.path, sock, failed_files, os.path.dirname(entry.path))
+			
+	def _send(self, file_path: str, sock: socket.socket, failed_files: list[str], full_path: str | None = None):
+		"""
+		The actual method for sending files
+
+		Args:
+			file_path (str): The path to the file that needs to be sent.
+			sock (socket.socket): A socket connection
+			failed_files (list[str]): A list that holds file paths that weren't sent
+				successfully
+			full_path (str | None): If the file to be sent is to be in its own dir,
+				The dir path is attached here. Helps to create the dir first before
+				writing the file to the dir. Defaults to None.
+		"""
+		f_size = os.path.getsize(file_path)
+		filename =  self._safe_filename(file_path)
+
+		if full_path is not None:
+			header = self._prep_header(filename, f_size, full_path)
+		else:
+			header = self._prep_header(filename, f_size)
+
+		sock.sendall(len(header).to_bytes(4, "big"))
+		sock.sendall(header)
+
+		try:
+			with open(file_path, "rb") as f:
+				while chunk := f.read(self.CHUNK_SIZE):
+					sock.sendall(chunk)
+
+			data = self._recv_exact(sock, 1)
+
+			if data != self.OK_STATUS:
+				failed_files.append(file_path)
+
+		except Exception:
+			failed_files.append(file_path)
+			return
+
+	def _is_dir(self, path: str) -> bool:
+		"""
+		Checks if a path is a dir or a file
+
+		Args:
+			path (str): The path
+
+		Returns:
+			bool: True if it is a dir else False
+		"""
+		return os.path.isdir(path)
+
+	def _dir_item_len(self, path: str) -> int:
+		"""Return the total lenght of item in the dir"""
+		total = 0
+
+		for _ in os.scandir(path):
+			total += 1
+
+		return total
+
+	def _prep_header(self, filename: str, size: int, full_path: str | None = None) -> bytes:
 		"""
 		Prepares the header by combining the filename and
 		size of the data to be sent. It also replaces \n
@@ -378,6 +441,8 @@ class CFTT:
 		Args:
 			filename (str): The name of the data or file being sent
 			size (int): The size of the file in bytes
+			full_path (str): The full path of the file. Used mostly
+				to get the base dir on where to save the file
 
 		Returns:
 			bytes: A header byte comprising of the filename and the
@@ -386,10 +451,21 @@ class CFTT:
 		if "\n" in filename:
 			filename = filename.replace("\n", "")
 
-		header = f"{filename}\n{size}".encode("utf-8")
+		if full_path is not None:
+			if self.entry_dir in full_path:
+				parts = full_path.split(self.entry_dir, 1)
+
+				full_path = f"{self.entry_dir}{parts[1]}" if parts[1] != "" \
+					else self.entry_dir
+
+			base_dir = os.path.normpath(full_path)
+
+			header = f"{filename}\n{size}\n{base_dir}".encode("utf-8")
+
+		else:
+			header = f"{filename}\n{size}".encode("utf-8")
 
 		return header
-
 
 	def _recv_exact(self, sock: socket.socket, n: int):
 		"""Receives the exact amount of bytes from a socket"""
@@ -405,11 +481,48 @@ class CFTT:
 
 		return bytes(buf)
 
-	def _parse_header(self, header: str, delimiter: str = "\n") -> tuple[str, int]:
+	def _dir_recv(self, conn: socket.socket, dest: str):
+		"""Recursively save files to a dir"""
+		dir_item_len = int.from_bytes(self._recv_exact(conn, 4), "big")
+
+		for _ in range(dir_item_len):
+			dir_or_file = self._recv_exact(conn, 1)
+			if dir_or_file == self.DIR:
+				self._dir_recv(conn, dest)
+			else:
+				self._receive(conn, dest)
+
+	def _receive(self, conn: socket.socket, dest: str):
+		"""The actual method that saves files to disk"""
+		header_len = int.from_bytes(self._recv_exact(conn, 4), "big")
+		
+		header = self._recv_exact(conn, header_len).decode("utf-8")
+
+		_header = self._parse_header(header)
+
+		base_dir = None
+
+		if len(_header) == 3:
+			filename, size, base_dir = _header
+		else:
+			filename, size = _header
+
+		if base_dir is not None:
+			dest = os.path.join(dest, base_dir)
+
+			if not os.path.exists(dest):
+				os.makedirs(dest, exist_ok=True)
+
+		self._recv_file(conn, size, filename, dest)
+
+	def _parse_header(self, header: str, delimiter: str = "\n") -> tuple[str, int] | tuple[str, int, str]:
 		"""
 		Returns a tuple of filename and size from a header by delimeter sepratation
 		"""
-		_header = header.split(delimiter, 1)
+		_header = header.split(delimiter)
+
+		if len(_header) == 3:
+			return _header[0], int(_header[1]), _header[2]
 
 		return _header[0], int(_header[1])
 
@@ -443,6 +556,8 @@ class CFTT:
 					f.write(chunk)
 
 					remaining -= len(chunk)
+
+				conn.sendall(self.OK_STATUS)
 			
 			except (OSError, PermissionError):
 				raise
