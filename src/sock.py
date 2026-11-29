@@ -4,6 +4,7 @@ import threading
 import os
 from collections.abc import Callable
 from typing import Any
+from functools import partial
 
 class DiscoveryChannel:
 	"""
@@ -31,6 +32,8 @@ class DiscoveryChannel:
 		self._event = threading.Event()
 		self._thread = None
 
+		self.listner_addr = None
+
 
 	def broadcast(self, pin: str | None = None):
 		"""
@@ -44,7 +47,7 @@ class DiscoveryChannel:
 
 		self._thread.start()
 
-	def listen(self, pin: str | None = None, ldevices: Callable[[tuple[str, int, str]], Any] | None = None):
+	def listen(self, pin: str | None = None, ldevices: Callable[[tuple[str, int, str], Callable[[]]], Any] | None = None):
 		"""
 		The sending device needs a way to get the IP and PORT of the device it
 		needs to send data to over the network. The receiving device needs to
@@ -56,6 +59,14 @@ class DiscoveryChannel:
 		"""
 		if pin is None and ldevices is None:
 			raise RuntimeError("Either pin or a ldevices should be provided")
+
+		HOST = self._get_local_ip()
+		HOST_NAME = socket.gethostname()
+
+		msg = f"{HOST}|{self.PORT}|{HOST_NAME}|{self.DISCOVERY_UNIQ_ID}|ACK".encode("utf-8")
+
+		def snd_bc_msg(sock: socket.socket, msg: bytes, addr: str):
+			sock.sendto(msg, addr)
 
 		# Holds the list of devices found
 		devices_found = set()
@@ -90,10 +101,12 @@ class DiscoveryChannel:
 						if not addr_info:
 							continue
 
+						sock.sendto(msg, addr)
 						return addr_info
 
 					if ldevices:
-						self._listen(data, devices_found, ldevices)
+						func = partial(snd_bc_msg, sock, msg, addr)
+						self._listen(sock, data, devices_found, ldevices, func)
 
 
 				except (UnicodeDecodeError, ValueError):
@@ -124,40 +137,16 @@ class DiscoveryChannel:
 
 				sock.sendto(msg.encode("utf-8"), self.BROADCAST_ADDR)
 
-				if pin:
-					ack_deadline = time.monotonic() + 2.0
+				if i == 9:
+					self._event.set() # On the 9 iteration call set to free the thread for cleaning
 
-					while time.monotonic() < ack_deadline:
-						remaining = ack_deadline - time.monotonic()
+				addr = self._get_listner_addr_info(sock)
+				
+				if addr is None:
+					continue
 
-						if remaining <= 0:
-							break
-
-						sock.settimeout(remaining)
-
-						try:
-							data, _ = sock.recvfrom(1024)
-
-							data = data.decode()
-
-							if self.DISCOVERY_UNIQ_ID in data:
-								parts = data.split("|")
-
-								if self.DISCOVERY_UNIQ_ID != parts[0] or "Ack" != parts[1]:
-									raise RuntimeError("Wrong Ack")
-
-								self._event.set()
-								return
-
-						except socket.timeout:
-							break
-				else:
-					if i == 9:
-						self._event.set() # On the 9 iteration call set to free the thread for cleaning
-
-					# Wait for 2s before looping again.
-					# Makes the total broadcast last for 20s
-					self._event.wait(2.0)
+				self.listner_addr = addr
+					
 
 	def _stop_broadcasting(self):
 		"""
@@ -198,12 +187,9 @@ class DiscoveryChannel:
 		if pin is not None and _pin is not None and pin != _pin:
 			return False
 
-		ack_msg = f"{self.DISCOVERY_UNIQ_ID}|Ack".encode()
-
-		sock.sendto(ack_msg, addr)
 		return (ip, int(port), name)
 
-	def _listen(self, data: str, devices_found: set[str], ldevices: Callable[[tuple[str, int, str]], Any]) -> None:
+	def _listen(self, sock: socket.socket, data: str, devices_found: set[str], ldevices: Callable[[tuple[str, int, str], Callable[[]]], Any], func: Callable[[]]) -> None:
 		"""
 		Listens on a broadcast and adds found devices to a set and also sends the found
 		device to the UI. This enables the UI to choose which device to connect to based on the name
@@ -217,7 +203,36 @@ class DiscoveryChannel:
 			devices_found.add(name)
 
 			device = (ip, int(port), name)
-			ldevices(device)
+			ldevices(device, func)
+
+	def _get_listner_addr_info(self, sock: socket.socket) -> tuple[str, int, str] | None:
+		ack_deadline = time.monotonic() + 2.0
+							
+		while time.monotonic() < ack_deadline:
+			remaining = ack_deadline - time.monotonic()
+
+			if remaining <= 0:
+				break
+
+			sock.settimeout(remaining)
+			try:
+				data, _ = sock.recvfrom(1024)
+
+				data = data.decode()
+
+				if self.DISCOVERY_UNIQ_ID in data:
+					parts = data.split("|")
+
+					if self.DISCOVERY_UNIQ_ID != parts[3] or "ACK" != parts[4]:
+						raise RuntimeError("Wrong Ack")
+
+					self._event.set()
+					addr = (parts[0], int(parts[1]), parts[2])
+					return addr
+			except socket.timeout:
+				break
+
+	
 
 
 
