@@ -14,7 +14,6 @@ channel = DiscoveryChannel()
 sock = CFTT()
 
 BLUE = ft.Colors.BLUE_600
-RECEIVE_TIMEOUT = 20  # seconds
 DESKTOP = {ft.PagePlatform.WINDOWS, ft.PagePlatform.MACOS, ft.PagePlatform.LINUX}
 
 
@@ -26,17 +25,11 @@ def stop_channel(target: DiscoveryChannel | None = None):
         pass
 
 
-def cancel_receive():
-    """TODO: abort an in-flight sock.receive() here (close its listening
-    socket, set its stop flag, etc). Until you do, a timed-out receive thread
-    keeps running in the background."""
-    pass
-
-
 # ----------------------------------------------------------------- state
 @dataclass
 class ReceiveSession:
     receive_done: threading.Event = field(default_factory=threading.Event)
+    cancel_event: threading.Event = field(default_factory=threading.Event)
     broadcast_error: Exception | None = None
     receive_error: Exception | None = None
     discovery: DiscoveryChannel | None = None
@@ -48,12 +41,53 @@ class ReceiveDiscoveryChannel(DiscoveryChannel):
     def __init__(self, session: ReceiveSession):
         super().__init__()
         self.session = session
+        self._broadcast_lock = threading.Lock()
+        self._broadcast_started = False
+
+    def broadcast(self, pin: str | None = None):
+        with self._broadcast_lock:
+            if self._broadcast_started:
+                return
+            self._broadcast_started = True
+        super().broadcast(pin)
 
     def _broadcast(self, pin: str | None):
         try:
             super()._broadcast(pin)
         except OSError as ex:
             self.session.broadcast_error = ex
+
+
+def run_receive_loop(
+    receiver: CFTT,
+    session: ReceiveSession,
+    dest: str,
+    on_start: Callable[[], None],
+    on_progress: Callable[[int, int], None],
+    on_idle: Callable[[], None],
+) -> None:
+    try:
+        while not session.cancel_event.is_set() and session.broadcast_error is None:
+            transfer_started = threading.Event()
+
+            def mark_transfer_started():
+                transfer_started.set()
+                on_start()
+
+            receiver.receive(
+                dest=dest,
+                on_start=mark_transfer_started,
+                on_progress=on_progress,
+            )
+            if session.cancel_event.is_set():
+                break
+            on_idle()
+            if not transfer_started.is_set():
+                session.cancel_event.wait(0.25)
+    except Exception as ex:
+        session.receive_error = ex
+    finally:
+        session.receive_done.set()
 
 
 @dataclass
@@ -68,6 +102,7 @@ class AppState:
     task: asyncio.Task | None = None
     on_enter: object = None
     receive: ReceiveSession | None = None
+    connected_device: tuple[str, int, str] | None = None
 
 
 # ----------------------------------------------------------------- UI helpers
@@ -183,7 +218,16 @@ async def main(page: ft.Page):
     # ================================================================= SEND: pick files
     def files_view():
         file_list = ft.Column(expand=True, scroll=ft.ScrollMode.AUTO, spacing=0)
-        send_btn = big_button("Send", nav("/send/pin"), icon=ft.Icons.SEND, width=300, height=60)
+
+        async def start_sending(e):
+            route = "/send/search" if state.connected_device else "/send/pin"
+            await page.push_route(route)
+
+        async def cancel_connection(e):
+            state.connected_device = None
+            await page.push_route("/")
+
+        send_btn = big_button("Send", start_sending, icon=ft.Icons.SEND, width=300, height=60)
 
         def remover(path):
             def _remove(e):
@@ -252,6 +296,20 @@ async def main(page: ft.Page):
             page.update()
 
         refresh()
+        connection_controls = []
+        if state.connected_device:
+            _, _, device_name = state.connected_device
+            connection_controls = [
+                ft.Row(
+                    alignment=M,
+                    controls=[
+                        ft.Icon(ft.Icons.CHECK_CIRCLE, color=ft.Colors.GREEN_600),
+                        ft.Text(f"Remembered device: {device_name}"),
+                        ft.TextButton("Cancel connection", on_click=cancel_connection),
+                    ],
+                    wrap=True,
+                )
+            ]
         return ft.View(
             route="/send",
             appbar=appbar("Select files"),
@@ -265,6 +323,7 @@ async def main(page: ft.Page):
                         ft.Button("Add folder", icon=ft.Icons.FOLDER_OPEN, on_click=add_directory),
                     ],
                 ),
+                *connection_controls,
                 file_list,
                 send_btn,
             ],
@@ -396,7 +455,16 @@ async def main(page: ft.Page):
             state.task = asyncio.create_task(run())
 
         retry_btn = ft.Button("Retry", icon=ft.Icons.REFRESH, on_click=retry)
-        home_btn = ft.Button("Done", icon=ft.Icons.HOME, on_click=nav("/"))
+        send_more_btn = ft.Button("Send more", icon=ft.Icons.SEND, on_click=nav("/send"))
+
+        async def cancel_connection(e):
+            state.connected_device = None
+            await page.push_route("/send")
+
+        cancel_connection_btn = ft.TextButton(
+            "Cancel connection",
+            on_click=cancel_connection,
+        )
 
         async def send_to(ip, port, files, device_name=None):
             sent_count = 0
@@ -446,7 +514,12 @@ async def main(page: ft.Page):
                 state.failed_files = (
                     reported_failed_files or files[sent_count:] or list(files)
                 )
-                render(ft.Text(str(ex), color=ft.Colors.RED_600), retry_btn, text="Transfer failed")
+                render(
+                    ft.Text(str(ex), color=ft.Colors.RED_600),
+                    retry_btn,
+                    cancel_connection_btn,
+                    text="Transfer failed",
+                )
                 return
             progress_active = False
             state.failed_files = list(reported_failed_files)
@@ -454,11 +527,18 @@ async def main(page: ft.Page):
                 render(
                     ft.Text(f"{len(state.failed_files)} file(s) could not be sent."),
                     retry_btn,
+                    cancel_connection_btn,
                     text="Transfer incomplete",
                 )
                 return
             state.files.clear()
-            render(ft.Icon(ft.Icons.CHECK_CIRCLE, color=ft.Colors.GREEN_600, size=72), home_btn, text="Sent!")
+            render(
+                ft.Icon(ft.Icons.CHECK_CIRCLE, color=ft.Colors.GREEN_600, size=72),
+                ft.Text(f"Saved receiver for repeat transfers: {target}"),
+                send_more_btn,
+                cancel_connection_btn,
+                text="Sent!",
+            )
 
         async def run():
             pin = state.send_pin
@@ -466,6 +546,11 @@ async def main(page: ft.Page):
             token = object()
             scan["token"] = token
             scan["devices"] = {}
+            if state.connected_device:
+                ip, port, name = state.connected_device
+                scan["token"] = None
+                await send_to(ip, port, files, name)
+                return
             scan_done = threading.Event()
             scan["done"] = scan_done
             spinner = None
@@ -483,6 +568,7 @@ async def main(page: ft.Page):
                     if spinner:
                         spinner.cancel()
                     ip, port, name = device
+                    state.connected_device = device
                     await send_to(ip, port, files, name)
 
                 return chosen
@@ -551,6 +637,7 @@ async def main(page: ft.Page):
                     render(ft.Icon(ft.Icons.SEARCH_OFF, size=64), retry_btn, text="No device found")
                     return
                 ip, port, name = result
+                state.connected_device = result
                 scan["token"] = None
                 await send_to(ip, port, files, name)
                 return
@@ -581,66 +668,76 @@ async def main(page: ft.Page):
         async def retry(e=None):
             previous = state.receive
             if previous and not previous.receive_done.is_set():
-                render(ft.ProgressRing(), text="Preparing to receive again...")
+                previous.cancel_event.set()
+                await asyncio.to_thread(stop_channel, previous.discovery)
                 await asyncio.to_thread(previous.receive_done.wait)
             state.task = asyncio.create_task(run())
 
         retry_btn = ft.Button("Try again", icon=ft.Icons.REFRESH, on_click=retry)
-        home_btn = ft.Button("Done", icon=ft.Icons.HOME, on_click=nav("/"))
+        cancel_connection_btn = ft.TextButton(
+            "Cancel connection",
+            on_click=nav("/"),
+        )
 
         async def run():
             dest, pin = state.dest, state.recv_pin
             os.makedirs(dest, exist_ok=True)
             previous = state.receive
             if previous and not previous.receive_done.is_set():
-                render(ft.ProgressRing(), text="Preparing to receive...")
+                previous.cancel_event.set()
+                await asyncio.to_thread(stop_channel, previous.discovery)
                 await asyncio.to_thread(previous.receive_done.wait)
+
             s = ReceiveSession()
             discovery = ReceiveDiscoveryChannel(s)
+            receiver = CFTT()
+            receiver.channel = discovery
             s.discovery = discovery
             state.receive = s
             progress_active = True
-            receive_started = threading.Event()
             kwargs = {"pin": pin} if pin else {}
 
-            def do_broadcast():
-                try:
-                    discovery.broadcast(**kwargs)
-                except OSError as ex:
-                    s.broadcast_error = ex
-                except Exception as ex:
-                    s.broadcast_error = ex
+            def is_current_session():
+                return (
+                    progress_active
+                    and state.receive is s
+                    and state.route == "/receive/session"
+                )
 
             async def update_progress(received, total):
-                if (
-                    not progress_active
-                    or state.receive is not s
-                    or state.route != "/receive/session"
-                ):
+                if not is_current_session():
                     return
                 status.value = f"Receiving files... ({received}/{total})"
                 body.controls = [
                     ft.ProgressBar(value=received / total if total else 0),
                     ft.Text(f"Saving to: {dest}", size=12, text_align=ft.TextAlign.CENTER),
+                    cancel_connection_btn,
                 ]
                 page.update()
 
             async def update_started():
-                if (
-                    not progress_active
-                    or state.receive is not s
-                    or state.route != "/receive/session"
-                ):
+                if not is_current_session():
                     return
                 status.value = "Connected — receiving files..."
                 body.controls = [
                     ft.ProgressRing(),
                     ft.Text(f"Saving to: {dest}", size=12, text_align=ft.TextAlign.CENTER),
+                    cancel_connection_btn,
+                ]
+                page.update()
+
+            async def update_waiting():
+                if not is_current_session():
+                    return
+                status.value = "Connection active — waiting for a sender"
+                body.controls = [
+                    ft.Icon(ft.Icons.CHECK_CIRCLE, color=ft.Colors.GREEN_600, size=48),
+                    ft.Text(f"Listening for transfers • Saving to: {dest}", size=12),
+                    cancel_connection_btn,
                 ]
                 page.update()
 
             def on_start():
-                receive_started.set()
                 page.run_task(update_started)
 
             def on_progress(received, total):
@@ -648,73 +745,60 @@ async def main(page: ft.Page):
                 s.total_files = total
                 page.run_task(update_progress, received, total)
 
-            def do_receive():
-                try:
-                    sock.receive(
-                        dest=dest,
-                        on_start=on_start,
-                        on_progress=on_progress,
-                    )
-                except Exception as ex:
-                    s.receive_error = ex
-                finally:
-                    s.receive_done.set()
+            def on_idle():
+                page.run_task(update_waiting)
 
             render(
                 ft.ProgressRing(),
                 ft.Text(f"Saving to: {dest}", size=12, text_align=ft.TextAlign.CENTER),
-                text="Waiting for a sender...",
+                cancel_connection_btn,
+                text="Starting connection...",
             )
-            threading.Thread(target=do_broadcast, daemon=True).start()
-            threading.Thread(target=do_receive, daemon=True).start()
+            try:
+                discovery.broadcast(**kwargs)
+            except Exception as ex:
+                s.broadcast_error = ex
+                s.receive_done.set()
+            else:
+                threading.Thread(
+                    target=run_receive_loop,
+                    args=(receiver, s, dest, on_start, on_progress, on_idle),
+                    daemon=True,
+                ).start()
+                await update_waiting()
 
-            deadline = asyncio.get_running_loop().time() + RECEIVE_TIMEOUT
             while (
                 not s.receive_done.is_set()
-                and not receive_started.is_set()
-                and asyncio.get_running_loop().time() < deadline
+                and not s.cancel_event.is_set()
                 and s.broadcast_error is None
             ):
-                remaining = max(
-                    0, math.ceil(deadline - asyncio.get_running_loop().time())
-                )
-                status.value = f"Waiting for a sender... ({remaining}s)"
-                page.update()
-                await asyncio.sleep(min(1, remaining or 1))
-            if s.broadcast_error:
-                await asyncio.to_thread(stop_channel, discovery)
-                progress_active = False
-                if isinstance(s.broadcast_error, OSError):
-                    render(ft.Text("Connected to a WiFi?"), retry_btn, text="Network unavailable")
-                else:
-                    render(ft.Text(str(s.broadcast_error), color=ft.Colors.RED_600), retry_btn, text="Broadcast failed")
-                return
-            while not s.receive_done.is_set():
                 await asyncio.sleep(0.25)
-            await asyncio.to_thread(stop_channel, s.discovery)
+
+            if s.broadcast_error:
+                s.cancel_event.set()
+            await asyncio.to_thread(stop_channel, discovery)
+            if not s.receive_done.is_set():
+                await asyncio.to_thread(s.receive_done.wait)
             progress_active = False
 
+            if state.receive is not s or state.route != "/receive/session":
+                return
             if isinstance(s.broadcast_error, OSError) or isinstance(s.receive_error, OSError):
                 render(ft.Text("Connected to a WiFi?"), retry_btn, text="Network unavailable")
             elif s.broadcast_error:
-                render(ft.Text(str(s.broadcast_error), color=ft.Colors.RED_600), retry_btn, text="Broadcast failed")
-            elif s.receive_error:
-                render(ft.Text(str(s.receive_error), color=ft.Colors.RED_600), retry_btn, text="Receive failed")
-            elif s.received_files == 0:
-                render(ft.Text("No files received within 20 seconds."), retry_btn, text="No files received")
-            elif s.received_files < s.total_files:
                 render(
-                    ft.Text(f"Received {s.received_files} of {s.total_files} files."),
+                    ft.Text(str(s.broadcast_error), color=ft.Colors.RED_600),
                     retry_btn,
-                    text="Receive incomplete",
+                    text="Broadcast failed",
                 )
-            else:
+            elif s.receive_error:
                 render(
-                    ft.Icon(ft.Icons.CHECK_CIRCLE, color=ft.Colors.GREEN_600, size=72),
-                    ft.Text(f"Saved to: {dest}", size=12, text_align=ft.TextAlign.CENTER),
-                    home_btn,
-                    text="Files received!",
+                    ft.Text(str(s.receive_error), color=ft.Colors.RED_600),
+                    retry_btn,
+                    text="Receive failed",
                 )
+            elif s.cancel_event.is_set():
+                render(ft.Text("Connection cancelled."), retry_btn, text="Disconnected")
 
         state.on_enter = run
         return ft.View(
@@ -776,9 +860,9 @@ async def main(page: ft.Page):
         # leaving an unfinished receive session: shut it down
         if state.route == "/receive/session" and route != "/receive/session":
             s = state.receive
-            if s and not s.receive_done.is_set():
-                stop_channel(s.discovery)
-                cancel_receive()
+            if s:
+                s.cancel_event.set()
+                await asyncio.to_thread(stop_channel, s.discovery)
         state.route = route
 
         chain, r = [], route
@@ -806,6 +890,10 @@ async def main(page: ft.Page):
 
         async def on_window_event(e):
             if e.type == ft.WindowEventType.CLOSE:
+                if state.receive:
+                    state.receive.cancel_event.set()
+                    await asyncio.to_thread(stop_channel, state.receive.discovery)
+                state.connected_device = None
                 await asyncio.to_thread(stop_channel)
                 await page.window.destroy()
 
