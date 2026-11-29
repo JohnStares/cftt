@@ -221,9 +221,6 @@ class DiscoveryChannel:
 
 
 
-
-
-
 class CFTT:
 	"""
 	Stands for Custom File Transfer Tool.
@@ -311,6 +308,7 @@ class CFTT:
 		self.channel.broadcast()
 
 		with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as sock:
+			sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
 			sock.bind(("", self.channel.PORT))
 			sock.listen(1)
 			sock.settimeout(20.0)
