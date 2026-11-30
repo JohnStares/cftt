@@ -82,8 +82,9 @@ def run_receive_loop(
             )
             if session.cancel_event.is_set():
                 break
-            on_idle()
-            if not transfer_started.is_set():
+            if transfer_started.is_set():
+                on_idle()
+            else:
                 session.cancel_event.wait(0.25)
     except Exception as ex:
         session.receive_error = ex
@@ -112,6 +113,7 @@ class AppState:
     receive_total: int = 0
     progress_expanded: bool = False
     monitor_task: asyncio.Task | None = None
+    receive_generation: int = 0
 
 
 # ----------------------------------------------------------------- UI helpers
@@ -288,6 +290,9 @@ async def main(page: ft.Page):
         state.recv_pin = None
         await refresh_transfer_ui()
         if route:
+            if route == state.route:
+                await route_change()
+                return
             await page.push_route(route)
 
     def start_peer_receiver(
@@ -305,9 +310,11 @@ async def main(page: ft.Page):
         state.receive = session
 
         def on_start():
+            state.receive_generation += 1
             state.receiving = True
             state.received_files = 0
             state.receive_total = 0
+            state.progress_expanded = True
             page.run_task(refresh_transfer_ui)
 
         def on_progress(received: int, total: int):
@@ -316,9 +323,17 @@ async def main(page: ft.Page):
             state.receive_total = total
             page.run_task(refresh_transfer_ui)
 
+        async def finish_receive_ui(generation: int):
+            await asyncio.sleep(1)
+            if (
+                state.receive is session
+                and state.receive_generation == generation
+            ):
+                state.receiving = False
+                await refresh_transfer_ui()
+
         def on_idle():
-            state.receiving = False
-            page.run_task(refresh_transfer_ui)
+            page.run_task(finish_receive_ui, state.receive_generation)
 
         try:
             discovery.broadcast(pin=state.recv_pin)
@@ -378,16 +393,11 @@ async def main(page: ft.Page):
                     wrap=True,
                 )
             )
+        home_buttons = [big_button("Send", nav("/send"))]
+        if not state.connected_device:
+            home_buttons.append(big_button("Receive", nav("/receive")))
         home_controls.append(
-            ft.Row(
-                alignment=M,
-                spacing=20,
-                wrap=True,
-                controls=[
-                    big_button("Send", nav("/send")),
-                    big_button("Receive", nav("/receive")),
-                ],
-            )
+            ft.Row(alignment=M, spacing=20, wrap=True, controls=home_buttons)
         )
         return ft.View(
             route="/",
