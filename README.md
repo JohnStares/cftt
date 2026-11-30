@@ -13,6 +13,10 @@ It is still under development and has not been packaged for general use.
 - Select and send one or more files to another device running CFTT.
 - Find devices on the local network by their device name, or connect using a
   PIN.
+- Keep a discovered device ready for additional transfers in the same app
+  session; both devices listen for incoming transfers, and a shared progress
+  panel shows sending and receiving activity until the connection is cancelled
+  or the app closes.
 - Receive files and choose where they are saved.
 - Show transfer progress and retry files that did not send successfully.
 - Run as a Flet app, with desktop and mobile platforms as development targets.
