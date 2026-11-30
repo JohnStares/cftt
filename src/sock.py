@@ -555,19 +555,22 @@ class CFTT:
 		# it from its side.
 		dest = os.path.join(dest, self._safe_filename(filename))
 
+		buf = bytearray(self.CHUNK_SIZE)
+		mv = memoryview(buf)
+
 		with open(dest, "wb", buffering=0) as f:
 			remaining = size
 
 			try:
 				while remaining > 0:
-					chunk = conn.recv(min(self.CHUNK_SIZE, remaining))
+					n = conn.recv_into(mv, min(self.CHUNK_SIZE, remaining))
 
-					if not chunk:
+					if n == 0:
 						raise ConnectionError("Connection Lost")
+					
+					f.write(mv[:n])
 
-					f.write(chunk)
-
-					remaining -= len(chunk)
+					remaining -= n
 
 				conn.sendall(self.OK_STATUS)
 			
