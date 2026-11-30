@@ -412,8 +412,7 @@ class CFTT:
 
 		try:
 			with open(file_path, "rb") as f:
-				while chunk := f.read(self.CHUNK_SIZE):
-					sock.sendall(chunk)
+				sock.sendfile(f)
 
 			data = self._recv_exact(sock, 1)
 
