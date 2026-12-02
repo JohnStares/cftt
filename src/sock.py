@@ -96,7 +96,7 @@ class DiscoveryChannel:
 						continue
 
 					if pin is not None:
-						addr_info = self._listen_via_pin(sock, data, pin, addr)
+						addr_info = self._validate_pin(data, pin)
 
 						if not addr_info:
 							continue
@@ -106,7 +106,7 @@ class DiscoveryChannel:
 
 					if ldevices:
 						func = partial(snd_bc_msg, sock, msg, addr)
-						self._listen(sock, data, devices_found, ldevices, func)
+						self._add_device(data, devices_found, ldevices, func)
 
 
 				except (UnicodeDecodeError, ValueError):
@@ -171,10 +171,11 @@ class DiscoveryChannel:
 			except OSError:
 				return "127.0.0.1"
 
-	def _listen_via_pin(self, sock: socket.socket, data: str, pin: str, addr: socket._RetAddress) -> tuple[str, int, str] | bool:
+	def _validate_pin(self, data: str, pin: str) -> tuple[str, int, str] | bool:
 		"""
-		Listens on a broadcast via a pin. If the pin matches, it sends an ack back to the
-		broadcaster to stop broadcasting
+		Validates the pin sent by the broadcaster.
+		If the pin matched, it returns the ip, port and broadcaster name
+		else it returns False
 
 		Returns:
 			tuple[str, int, str] | bool: A tuple of ip, port and dname that the pin matches or False
@@ -189,9 +190,9 @@ class DiscoveryChannel:
 
 		return (ip, int(port), name)
 
-	def _listen(self, sock: socket.socket, data: str, devices_found: set[str], ldevices: Callable[[tuple[str, int, str], Callable[[]]], Any], func: Callable[[]]) -> None:
+	def _add_device(self, data: str, devices_found: set[str], ldevices: Callable[[tuple[str, int, str], Callable[[]]], Any], func: Callable[[]]) -> None:
 		"""
-		Listens on a broadcast and adds found devices to a set and also sends the found
+		Adds found devices to a set and also sends the found
 		device to the UI. This enables the UI to choose which device to connect to based on the name
 		"""
 		id, ip, port, name = data.split("|")
