@@ -8,7 +8,15 @@ from dataclasses import dataclass, field
 
 import flet as ft
 
-from src.sock import DiscoveryChannel, CFTT
+try:
+    # This import is for when it is packaged for
+    # either mobile or iOS
+    from sock import DiscoveryChannel, CFTT
+except ImportError:
+    # This import is used for development
+    # when called from the main.py file in
+    # the root dir
+    from src.sock import DiscoveryChannel, CFTT
 
 
 channel = DiscoveryChannel()
