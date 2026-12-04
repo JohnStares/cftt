@@ -1,5 +1,24 @@
+import os
+
 from sock import DiscoveryChannel
-from src.main import ReceiveDiscoveryChannel, ReceiveSession, run_receive_loop
+from src.main import (
+    ReceiveDiscoveryChannel,
+    ReceiveSession,
+    merge_selected_paths,
+    run_receive_loop,
+)
+
+
+def test_merge_selected_paths_normalizes_and_deduplicates():
+    existing = ["/tmp/already-selected"]
+
+    added = merge_selected_paths(
+        existing,
+        ["new-file.txt", "/tmp/already-selected", None, "new-file.txt"],
+    )
+
+    assert added == [os.path.abspath("new-file.txt")]
+    assert existing == ["/tmp/already-selected"]
 
 
 def test_receive_broadcast_reports_oserror(monkeypatch):
