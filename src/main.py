@@ -24,6 +24,29 @@ sock = CFTT()
 
 BLUE = ft.Colors.BLUE_600
 DESKTOP = {ft.PagePlatform.WINDOWS, ft.PagePlatform.MACOS, ft.PagePlatform.LINUX}
+ANDROID_DOWNLOADS = "/storage/emulated/0/Download"
+
+
+def merge_selected_paths(existing: list[str], selected: list[str | None]) -> list[str]:
+    known = set(existing)
+    added = []
+    for path in selected:
+        if not path:
+            continue
+        absolute_path = os.path.abspath(path)
+        if absolute_path not in known:
+            known.add(absolute_path)
+            added.append(absolute_path)
+    return added
+
+
+def validate_directory_access(directory: str) -> None:
+    with os.scandir(directory) as entries:
+        for entry in entries:
+            if entry.is_dir():
+                validate_directory_access(entry.path)
+            elif entry.is_file() and not os.access(entry.path, os.R_OK):
+                raise PermissionError(f"Cannot read file: {entry.path}")
 
 
 # ----------------------------------------------------------------- backend glue
@@ -160,21 +183,32 @@ async def main(page: ft.Page):
         prefs = None
     try:
         downloads = await ft.StoragePaths().get_downloads_directory()
-
         if downloads is None:
             downloads = os.getcwd()
-            
     except Exception:
         downloads = os.getcwd()
 
-    state.default_dest = os.path.join(downloads, "cftt")
+    previous_default_dest = os.path.join(downloads, "cftt")
+    default_downloads = (
+        ANDROID_DOWNLOADS
+        if page.platform == ft.PagePlatform.ANDROID
+        else downloads
+    )
+    state.default_dest = os.path.join(default_downloads, "cftt")
     saved = None
     if prefs:
         try:
             saved = await prefs.get("dest")
         except Exception:
             pass
-    state.dest = saved or state.default_dest
+    if (
+        isinstance(saved, str)
+        and saved
+        and os.path.normpath(saved) != os.path.normpath(previous_default_dest)
+    ):
+        state.dest = saved
+    else:
+        state.dest = state.default_dest
 
     async def save_dest():
         if prefs:
@@ -405,7 +439,7 @@ async def main(page: ft.Page):
         if not state.connected_device:
             home_buttons.append(big_button("Receive", nav("/receive")))
         home_controls.append(
-            ft.Row(alignment=M, spacing=20, wrap=True, controls=home_buttons)
+            ft.Row(alignment=M, spacing=20, wrap=True, controls=home_buttons) #pyright: ignore
         )
         return ft.View(
             route="/",
@@ -424,6 +458,7 @@ async def main(page: ft.Page):
     # ================================================================= SEND: pick files
     def files_view():
         file_list = ft.Column(expand=True, scroll=ft.ScrollMode.AUTO, spacing=0)
+        folder_error = ft.Text(color=ft.Colors.RED_600, visible=False)
 
         async def start_sending(e):
             route = "/send/search" if state.connected_device else "/send/pin"
@@ -478,11 +513,12 @@ async def main(page: ft.Page):
             if state.failed_files:
                 state.files = list(state.failed_files)
                 state.failed_files.clear()
-            for f in picked:
-                if f.path:
-                    path = os.path.abspath(f.path)
-                    if path not in state.files:
-                        state.files.append(path)
+            paths = await asyncio.to_thread(
+                merge_selected_paths,
+                state.files,
+                [file.path for file in picked],
+            )
+            state.files.extend(paths)
             refresh()
             page.update()
 
@@ -490,11 +526,21 @@ async def main(page: ft.Page):
             directory = await ft.FilePicker().get_directory_path()
             if not directory:
                 return
+
+            root = os.path.abspath(directory)
+            try:
+                await asyncio.to_thread(validate_directory_access, root)
+            except OSError as ex:
+                folder_error.value = f"Cannot read this folder: {ex}."
+                folder_error.visible = True
+                page.update()
+                return
+
+            folder_error.visible = False
             if state.failed_files:
                 state.files = list(state.failed_files)
                 state.failed_files.clear()
 
-            root = os.path.abspath(directory)
             if root not in state.files:
                 state.files.append(root)
             refresh()
@@ -525,10 +571,17 @@ async def main(page: ft.Page):
                     wrap=True,
                     controls=[
                         ft.Button("Add files", icon=ft.Icons.ADD, on_click=add_files),
-                        ft.Button("Add folder", icon=ft.Icons.FOLDER_OPEN, on_click=add_directory),
+                        ft.Button(
+                            "Add folder",
+                            icon=ft.Icons.FOLDER_OPEN,
+                            on_click=add_directory,
+                            visible=page.platform
+                            not in {ft.PagePlatform.ANDROID, ft.PagePlatform.IOS},
+                        ),
                     ],
                 ),
                 *connection_controls,
+                folder_error,
                 file_list,
                 send_btn,
             ],
@@ -604,7 +657,7 @@ async def main(page: ft.Page):
             width=size, height=size,
             alignment=ft.Alignment.TOP_CENTER,
             rotate=ft.Rotate(angle=0, alignment=ft.Alignment.CENTER),
-            animate_rotation=ft.Animation(1600, ft.AnimationCurve.LINEAR),
+            animate_rotation=ft.Animation(30, ft.AnimationCurve.LINEAR),
             content=ft.Container(width=3, height=size / 2, bgcolor=ft.Colors.GREEN_ACCENT_400),
         )
 
@@ -638,12 +691,15 @@ async def main(page: ft.Page):
             )
 
         async def spin():
-            angle = 0.0
+            loop = asyncio.get_running_loop()
+            started_at = loop.time()
+            interval = 0.03
+            rotation_period = 4.0
             while True:
-                angle += math.tau
+                angle = math.tau * ((loop.time() - started_at) / rotation_period)
                 sweep.rotate = ft.Rotate(angle=angle, alignment=ft.Alignment.CENTER)
                 sweep.update()
-                await asyncio.sleep(1.6)
+                await asyncio.sleep(interval)
 
         def render(*controls, text=""):
             if state.route != "/send/search":
@@ -941,7 +997,21 @@ async def main(page: ft.Page):
             page.update()
 
         async def run():
-            os.makedirs(state.dest, exist_ok=True)
+            try:
+                os.makedirs(state.dest, exist_ok=True)
+            except OSError as ex:
+                message = f"Cannot access destination folder {state.dest}: {ex}"
+                if page.platform == ft.PagePlatform.ANDROID:
+                    message += (
+                        "\nEnable All files access for CFTT in Android Settings "
+                        "and try again."
+                    )
+                render(
+                    ft.Text(message, color=ft.Colors.RED_600),
+                    retry_btn,
+                    text="Cannot access destination folder",
+                )
+                return
             session = start_peer_receiver(on_peer_found)
             if session.broadcast_error:
                 render(
