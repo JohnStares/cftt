@@ -1,11 +1,14 @@
 import os
 
+import pytest
+
 from sock import DiscoveryChannel
 from src.main import (
     ReceiveDiscoveryChannel,
     ReceiveSession,
     merge_selected_paths,
     run_receive_loop,
+    validate_directory_access,
 )
 
 
@@ -19,6 +22,23 @@ def test_merge_selected_paths_normalizes_and_deduplicates():
 
     assert added == [os.path.abspath("new-file.txt")]
     assert existing == ["/tmp/already-selected"]
+
+
+def test_validate_directory_access_finds_unreadable_nested_folder(tmp_path, monkeypatch):
+    root = tmp_path / "mobland"
+    nested = root / "private"
+    nested.mkdir(parents=True)
+    original_scandir = os.scandir
+
+    def deny_nested(path):
+        if os.fspath(path) == str(nested):
+            raise PermissionError("storage access denied")
+        return original_scandir(path)
+
+    monkeypatch.setattr(os, "scandir", deny_nested)
+
+    with pytest.raises(PermissionError, match="storage access denied"):
+        validate_directory_access(str(root))
 
 
 def test_receive_broadcast_reports_oserror(monkeypatch):
