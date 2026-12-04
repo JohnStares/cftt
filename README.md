@@ -1,5 +1,7 @@
 # CFTT
 
+![CFTT icon](cftt_icon.png)
+
 **CFTT** stands for **Custom File Transfer Tool**. The name is a little
 unusual; it was a practical choice for a personal project, not a polished
 product name.
