@@ -301,7 +301,14 @@ class CFTT:
 
 				except Exception:
 					failed_files.extend(files_path[idx:])
-					return
+
+					if on_failed_files is not None:
+						# Convert the failed_files to a list to remove duplicate
+						# file paths and convert back to a list before passing it
+						# to on_failed_files callback
+						on_failed_files(list(set(failed_files)))
+
+					raise
 
 		if on_failed_files is not None and len(failed_files) > 0:
 			on_failed_files(failed_files)
@@ -422,7 +429,7 @@ class CFTT:
 
 		except Exception:
 			failed_files.append(file_path)
-			return
+			raise
 
 	def _is_dir(self, path: str) -> bool:
 		"""
