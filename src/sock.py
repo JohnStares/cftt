@@ -362,11 +362,11 @@ class CFTT:
 							if on_progress:
 								on_progress(received, files_len)
 
-					except (OSError, PermissionError, ConnectionError) as e:
+					except (OSError, PermissionError, ConnectionError, Exception):
 						# Notify the sender that a file failed so they keep
 						# record of it and maybe try resending the failed file(s) again
 						conn.sendall(self.ERROR_STATUS)
-						return
+						raise
 
 			except socket.timeout:
 				# This closes the socket if sock.accept() stays longer than 20s
@@ -374,7 +374,7 @@ class CFTT:
 				return
 			except OSError:
 				# This will be logged
-				return
+				raise
 
 	def stop(self):
 		"""A shortcut on DiscoveryChannel().stop() method"""
@@ -425,7 +425,7 @@ class CFTT:
 			data = self._recv_exact(sock, 1)
 
 			if data != self.OK_STATUS:
-				failed_files.append(file_path)
+				raise Exception
 
 		except Exception:
 			failed_files.append(file_path)
