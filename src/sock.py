@@ -382,17 +382,17 @@ class CFTT:
 
 	def _send_dir(self, sock: socket.socket, path: str, failed_files: list[str]):
 		"""Recursively loop through directories to send only files"""
-		item_len = self._dir_item_len(path)
+		item_len, dirs_path, files_path = self._dir_info(path)
 
 		sock.sendall(self.DIR)
 		sock.sendall(item_len.to_bytes(4, "big"))
 
-		for entry in os.scandir(path):
-			if entry.is_dir():
-				self._send_dir(sock, entry.path, failed_files)
-			else:
-				sock.sendall(self.FILE)
-				self._send(entry.path, sock, failed_files, os.path.dirname(entry.path))
+		for fp in files_path:
+			sock.sendall(self.FILE)
+			self._send(fp, sock, failed_files, os.path.dirname(fp))
+
+		for dp in dirs_path:
+			self._send_dir(sock, dp, failed_files)
 			
 	def _send(self, file_path: str, sock: socket.socket, failed_files: list[str], full_path: str | None = None):
 		"""
@@ -443,14 +443,23 @@ class CFTT:
 		"""
 		return os.path.isdir(path)
 
-	def _dir_item_len(self, path: str) -> int:
-		"""Return the total lenght of item in the dir"""
+	def _dir_info(self, path: str) -> tuple[int, list[str], list[str]]:
+		"""Return the total lenght of item in the dir, the sub dirs path and files path"""
 		total = 0
+		dirs_path = []
+		files_path = []
 
-		for _ in os.scandir(path):
-			total += 1
+		with os.scandir(path) as sc:
+			for entry in sc:
+				if entry.is_dir(follow_symlinks=False):
+					dirs_path.append(entry.path)
+					total += 1
 
-		return total
+				if entry.is_file(follow_symlinks=False):
+					files_path.append(entry.path)
+					total += 1
+
+			return (total, dirs_path, files_path)
 
 	def _prep_header(self, filename: str, size: int, full_path: str | None = None) -> bytes:
 		"""
@@ -476,6 +485,8 @@ class CFTT:
 
 			if full_path.startswith("."):
 				full_path = os.path.basename(os.path.normpath(self.entry_dir))
+			else:
+				full_path = os.path.join(os.path.basename(os.path.normpath(self.entry_dir)), full_path)
 
 			base_dir = os.path.normpath(full_path)
 
@@ -526,6 +537,8 @@ class CFTT:
 		else:
 			filename, size = _header
 
+		dest_path = dest
+
 		if base_dir is not None:
 			base_dir = self._safe_base_dir(base_dir)
 			dest_path = os.path.realpath(os.path.join(dest, base_dir))
@@ -533,10 +546,9 @@ class CFTT:
 			if not dest_path.startswith(dest + os.sep):
 				raise ValueError("Wrong destination path")
 
-			if not os.path.exists(dest):
-				os.makedirs(dest_path, exist_ok=True)
+			os.makedirs(dest_path, exist_ok=True)
 
-		self._recv_file(conn, size, filename, dest)
+		self._recv_file(conn, size, filename, dest_path)
 
 	def _parse_header(self, header: str, delimiter: str = "\n") -> tuple[str, int] | tuple[str, int, str]:
 		"""
@@ -604,7 +616,7 @@ class CFTT:
 		name = name.rstrip("/")
 		name = os.path.basename(name)
 
-		for v in (".", "..", ","):
+		for v in ("..", ","):
 			if v in name:
 				raise ValueError(f"Invalid filename: {name!r}")
 
