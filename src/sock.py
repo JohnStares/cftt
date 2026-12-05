@@ -322,7 +322,7 @@ class CFTT:
 				the destination
 		"""
 
-		dest: str = kwargs["dest"]
+		dest: str = os.path.realpath(kwargs["dest"])
 		# Updates the UI on the progress of files that are received
 		on_progress: Callable[[int, int], Any] | None = kwargs.get("on_progress")
 		# Notifies the UI that it has started receiving files
@@ -528,10 +528,14 @@ class CFTT:
 			filename, size = _header
 
 		if base_dir is not None:
-			dest = os.path.join(dest, base_dir)
+			base_dir = self._safe_base_dir(base_dir)
+			dest_path = os.path.realpath(os.path.join(dest, base_dir))
+
+			if not dest_path.startswith(dest + os.sep):
+				raise ValueError("Wrong destination path")
 
 			if not os.path.exists(dest):
-				os.makedirs(dest, exist_ok=True)
+				os.makedirs(dest_path, exist_ok=True)
 
 		self._recv_file(conn, size, filename, dest)
 
@@ -561,7 +565,7 @@ class CFTT:
 
 		# The filename is rechecked to ensure that the sender didn't tamper with
 		# it from its side.
-		dest = os.path.join(dest, self._safe_filename(filename))
+		dest = os.path.realpath(os.path.join(dest, self._safe_filename(filename)))
 
 		buf = bytearray(self.CHUNK_SIZE)
 		mv = memoryview(buf)
@@ -601,10 +605,37 @@ class CFTT:
 		name = name.rstrip("/")
 		name = os.path.basename(name)
 
-		if name in ("", ".", "..", ","):
-			raise ValueError(f"Invalid filename: {name!r}")
+		for v in (".", "..", ","):
+			if v in name:
+				raise ValueError(f"Invalid filename: {name!r}")
 
 		return name
+
+
+	def _safe_base_dir(self, base_dir: str) -> str:
+		"""Validates the base dir"""
+		null_byte = "\x00"
+
+		if not base_dir or null_byte in base_dir:
+			raise ValueError("Invalid base_dir")
+
+		if os.path.isabs(base_dir) or base_dir.startswith(("/", "\\")):
+			raise ValueError("Absolute base_dir not allowed")
+
+		if os.path.splitdrive(base_dir)[0]:
+			raise ValueError("Windows drive letter not allowed")
+
+		dir_segment = base_dir.replace("\\", "/").split("/")
+		safe_segment = []
+
+		for seg in dir_segment:
+			if seg in ("", ".", ".."):
+				raise ValueError(f"Invalid dir segment: {seg!r}")
+
+			safe_segment.append(seg)
+
+		return os.path.join(*safe_segment)
+
 
 
 
