@@ -288,7 +288,7 @@ class CFTT:
 			for idx, file_path in enumerate(files_path):
 				try:
 					if self._is_dir(file_path):
-						self.entry_dir = os.path.basename(os.path.normpath(file_path))
+						self.entry_dir = file_path
 						self._send_dir(sock, file_path, failed_files)
 					else:
 						sock.sendall(self.FILE)
@@ -472,11 +472,10 @@ class CFTT:
 			filename = filename.replace("\n", "")
 
 		if full_path is not None:
-			if self.entry_dir in full_path:
-				parts = full_path.split(self.entry_dir, 1)
+			full_path = os.path.relpath(full_path, self.entry_dir)
 
-				full_path = f"{self.entry_dir}{parts[1]}" if parts[1] != "" \
-					else self.entry_dir
+			if full_path.startswith("."):
+				full_path = os.path.basename(os.path.normpath(self.entry_dir))
 
 			base_dir = os.path.normpath(full_path)
 
