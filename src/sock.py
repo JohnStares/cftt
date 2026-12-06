@@ -5,6 +5,7 @@ import os
 from collections.abc import Callable
 from typing import Any
 from functools import partial
+import shutil
 
 class DiscoveryChannel:
 	"""
@@ -253,6 +254,7 @@ class CFTT:
 	transferring data over the network.
 	"""
 	CHUNK_SIZE = 128 * 1024
+	MAX_HEADER = 64 * 1024
 	OK_STATUS = b"\x00"
 	ERROR_STATUS = b"\x01"
 	DIR = b"\x10"
@@ -423,6 +425,9 @@ class CFTT:
 		else:
 			header = self._prep_header(filename, f_size)
 
+		if len(header) > self.MAX_HEADER:
+			raise ValueError("Header too large")
+
 		sock.sendall(len(header).to_bytes(4, "big"))
 		sock.sendall(header)
 
@@ -585,6 +590,13 @@ class CFTT:
 		# The filename is rechecked to ensure that the sender didn't tamper with
 		# it from its side.
 		dest = os.path.realpath(os.path.join(dest, self._safe_filename(filename)))
+
+		# Checks if the system has enough disk space
+		# to write data
+		fds = shutil.disk_usage(dest).free
+
+		if size > fds:
+			raise ValueError("Not enough space on disk.")
 
 		buf = bytearray(self.CHUNK_SIZE)
 		mv = memoryview(buf)
