@@ -96,6 +96,7 @@ class DiscoveryChannel:
 						continue
 
 					if pin is not None:
+						pin = self._clean_pin(pin)
 						addr_info = self._validate_pin(data, pin)
 
 						if not addr_info:
@@ -128,7 +129,7 @@ class DiscoveryChannel:
 		with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as sock:
 			sock.setsockopt(socket.SOL_SOCKET, socket.SO_BROADCAST, 1)
 
-			msg = f"{self.DISCOVERY_UNIQ_ID}|{pin}|{HOST}|{self.PORT}|{HOST_NAME}" if pin is not None else \
+			msg = f"{self.DISCOVERY_UNIQ_ID}|{self._clean_pin(pin)}|{HOST}|{self.PORT}|{HOST_NAME}" if pin is not None else \
 				f"{self.DISCOVERY_UNIQ_ID}|{HOST}|{self.PORT}|{HOST_NAME}"
 
 			for i in range(10):
@@ -232,6 +233,13 @@ class DiscoveryChannel:
 					return addr
 			except socket.timeout:
 				break
+
+	def _clean_pin(self, pin: str) -> str:
+		"""Removes | from pin if it's present"""
+		if "|" in pin:
+			pin = pin.replace("|", "")
+
+		return pin
 
 	
 
