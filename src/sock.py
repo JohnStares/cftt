@@ -332,7 +332,7 @@ class CFTT:
 			sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
 			sock.bind(("", self.channel.PORT))
 			sock.listen(1)
-			sock.settimeout(20.0)
+			sock.settimeout(5.0)
 
 			received = 0
 
@@ -340,6 +340,8 @@ class CFTT:
 				conn, _ = sock.accept() # Blocking
 
 				with conn:
+					conn.settimeout(5.0)
+
 					on_start()
 					files_len = int.from_bytes(self._recv_exact(conn, 4), "big")
 
