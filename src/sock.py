@@ -287,7 +287,12 @@ class CFTT:
 		failed_files: list[str] = []
 
 		with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as sock:
-			sock.connect(addr)
+			sock.settimeout(10.0)
+			try:
+				sock.connect(addr)
+			except socket.timeout:
+				raise ConnectionError("Unable to connect")
+				
 
 			total_files = len(files_path)
 			sent = 0
