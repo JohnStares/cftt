@@ -589,7 +589,7 @@ class CFTT:
 
 		# The filename is rechecked to ensure that the sender didn't tamper with
 		# it from its side.
-		dest = os.path.realpath(os.path.join(dest, self._safe_filename(filename)))
+		_dest = os.path.realpath(os.path.join(dest, self._safe_filename(filename)))
 
 		# Checks if the system has enough disk space
 		# to write data
@@ -598,10 +598,22 @@ class CFTT:
 		if size > fds:
 			raise ValueError("Not enough space on disk.")
 
+
+		exists = True
+
+		while exists:
+			if os.path.exists(_dest) and os.path.getsize(_dest) == size:
+				# The file exists and its complete don't override
+				filename = self._add_suffix_to_filename(filename)
+				_dest = os.path.realpath(os.path.join(dest, self._safe_filename(filename)))
+				continue
+
+			exists = False
+
 		buf = bytearray(self.CHUNK_SIZE)
 		mv = memoryview(buf)
 
-		with open(dest, "wb", buffering=0) as f:
+		with open(_dest, "wb", buffering=0) as f:
 			remaining = size
 
 			try:
@@ -666,6 +678,54 @@ class CFTT:
 			safe_segment.append(seg)
 
 		return os.path.join(*safe_segment)
+
+
+	def _add_suffix_to_filename(self, filename: str) -> str:
+		"""Adds int suffix to already existing filename"""
+		parts = self._separate_ext(filename)
+		
+		if len(parts) == 1:
+			name, ext = parts[0], None
+		else:
+			name, ext = parts
+
+		if name[-1] == ")":
+			digits = ""
+			nc = -1
+
+			while True:
+				n = name[nc]
+
+				if n == "(":
+					break
+
+				if n.isdigit():
+					digits += n
+
+				nc += -1
+
+			name = name.rsplit("(", 1)[0]
+
+			name = f"{name}({int(digits[::-1]) + 1})"
+		else:
+			name = f"{name}(1)"
+
+		if ext is not None:
+			filename = f"{name}.{ext}"
+		else:
+			filename = name
+
+		return filename
+
+	def _separate_ext(self, filename: str) -> tuple[str, ...]:
+		"""Separates the filename from the extension"""
+		if "." in filename:
+			parts = tuple(filename.rsplit(".", 1))
+
+			return parts
+
+		return (filename,)
+
 
 
 
