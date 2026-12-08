@@ -62,6 +62,7 @@ def stop_channel(target: DiscoveryChannel | None = None):
 class ReceiveSession:
     receive_done: threading.Event = field(default_factory=threading.Event)
     cancel_event: threading.Event = field(default_factory=threading.Event)
+    peer_connected: threading.Event = field(default_factory=threading.Event)
     broadcast_error: Exception | None = None
     receive_error: Exception | None = None
     discovery: DiscoveryChannel | None = None
@@ -86,7 +87,7 @@ class ReceiveDiscoveryChannel(DiscoveryChannel):
     def _broadcast(self, pin: str | None):
         try:
             super()._broadcast(pin)
-        except OSError as ex:
+        except (OSError, RuntimeError) as ex:
             self.session.broadcast_error = ex
 
 
@@ -100,6 +101,11 @@ def run_receive_loop(
 ) -> None:
     try:
         while not session.cancel_event.is_set() and session.broadcast_error is None:
+            if not session.peer_connected.wait(timeout=0.25):
+                continue
+            if session.cancel_event.is_set() or session.broadcast_error is not None:
+                break
+
             transfer_started = threading.Event()
 
             def mark_transfer_started():
@@ -404,6 +410,7 @@ async def main(page: ft.Page):
                 if peer_addr is not None and peer_addr != observed_addr:
                     observed_addr = peer_addr
                     state.connected_device = peer_addr
+                    session.peer_connected.set()
                     if on_peer:
                         await on_peer(peer_addr)
                     await refresh_transfer_ui()
@@ -715,6 +722,7 @@ async def main(page: ft.Page):
         scan = {"token": None, "done": None, "devices": devices}
 
         async def retry(e=None):
+            scan["token"] = None
             done = scan["done"]
             if done and not done.is_set():
                 render(ft.ProgressRing(), text="Finishing device scan...")
@@ -722,6 +730,11 @@ async def main(page: ft.Page):
             state.task = asyncio.create_task(run())
 
         retry_btn = ft.Button("Retry", icon=ft.Icons.REFRESH, on_click=retry)
+        scan_again_btn = ft.Button(
+            "Scan again",
+            icon=ft.Icons.REFRESH,
+            on_click=retry,
+        )
         send_more_btn = ft.Button("Send more", icon=ft.Icons.SEND, on_click=nav("/send"))
 
         async def cancel_connection(e):
@@ -846,6 +859,13 @@ async def main(page: ft.Page):
             else:
                 render(radar, text="Scanning for nearby devices...")
                 spinner = asyncio.create_task(spin())
+                current_task = asyncio.current_task()
+                if current_task is not None:
+                    def stop_spinner_when_run_finishes(completed_task):
+                        if completed_task.done():
+                            spinner.cancel()
+
+                    current_task.add_done_callback(stop_spinner_when_run_finishes)
 
             def choose_device(device, announce_listener):
                 async def chosen(e):
@@ -904,9 +924,6 @@ async def main(page: ft.Page):
             def on_device_found(device, announce_listener):
                 page.run_task(show_device, device, announce_listener)
 
-            error = None
-            result = None
-
             def listen():
                 try:
                     if pin:
@@ -918,30 +935,44 @@ async def main(page: ft.Page):
             try:
                 result = await asyncio.to_thread(listen)
             except Exception as ex:
-                error = ex
-            finally:
                 if spinner:
                     spinner.cancel()
-
-            if scan["token"] is not token:
+                if scan["token"] is token:
+                    render(
+                        ft.Text(str(ex), color=ft.Colors.RED_600),
+                        retry_btn,
+                        text="Search failed",
+                    )
                 return
-            if error:
-                render(ft.Text(str(error), color=ft.Colors.RED_600), retry_btn, text="Search failed")
+            if scan["token"] is not token:
+                if spinner:
+                    spinner.cancel()
                 return
             if pin:
                 if not isinstance(result, tuple):
-                    render(ft.Icon(ft.Icons.SEARCH_OFF, size=64), retry_btn, text="No device found")
+                    if spinner:
+                        spinner.cancel()
+                    render(
+                        ft.Icon(ft.Icons.SEARCH_OFF, size=64),
+                        retry_btn,
+                        text="No device found",
+                    )
                     return
                 ip, port, name = result
                 state.connected_device = result
                 scan["token"] = None
+                if spinner:
+                    spinner.cancel()
                 asyncio.create_task(send_to(ip, port, files, name))
                 return
 
-            if not scan["devices"]:
-                render(ft.Icon(ft.Icons.SEARCH_OFF, size=64), retry_btn, text="No device found")
-                return
-            await render_devices(include_retry=True)
+            scan["token"] = None
+            if spinner:
+                spinner.cancel()
+            render(
+                scan_again_btn,
+                text="",
+            )
 
         state.on_enter = run
         return ft.View(
@@ -1020,15 +1051,52 @@ async def main(page: ft.Page):
                     text="Could not start connection",
                 )
                 return
-            if state.connected_device:
-                await on_peer_found(state.connected_device)
-            else:
+            render(
+                ft.ProgressRing(),
+                ft.Text(f"Saving to: {state.dest}", size=12),
+                cancel_connection_btn,
+                text="Broadcasting — waiting for a sender",
+            )
+
+            deadline = asyncio.get_running_loop().time() + 20
+            while (
+                state.receive is session
+                and not session.cancel_event.is_set()
+                and not session.peer_connected.is_set()
+                and not session.broadcast_error
+                and asyncio.get_running_loop().time() < deadline
+            ):
+                await asyncio.sleep(0.1)
+
+            discovery = session.discovery
+            if (
+                not session.broadcast_error
+                and discovery is not None
+                and discovery.listner_addr is not None
+            ):
+                session.peer_connected.set()
+            if session.peer_connected.is_set():
+                return
+            if session.broadcast_error:
+                session.cancel_event.set()
                 render(
-                    ft.ProgressRing(),
-                    ft.Text(f"Saving to: {state.dest}", size=12),
-                    cancel_connection_btn,
-                    text="Connection active — waiting for a peer",
+                    ft.Text(str(session.broadcast_error), color=ft.Colors.RED_600),
+                    retry_btn,
+                    text="Could not start connection",
                 )
+                await asyncio.to_thread(stop_channel, session.discovery)
+                await asyncio.to_thread(session.receive_done.wait)
+                return
+            if session.cancel_event.is_set():
+                return
+            session.cancel_event.set()
+            render(
+                ft.Icon(ft.Icons.SEARCH_OFF, size=64),
+                retry_btn,
+                text="No sender found — try again",
+            )
+            await asyncio.to_thread(stop_channel, session.discovery)
+            await asyncio.to_thread(session.receive_done.wait)
 
         state.on_enter = run
         return ft.View(
