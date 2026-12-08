@@ -1,4 +1,5 @@
 import os
+import threading
 
 import pytest
 
@@ -41,13 +42,14 @@ def test_validate_directory_access_finds_unreadable_nested_folder(tmp_path, monk
         validate_directory_access(str(root))
 
 
-def test_receive_broadcast_reports_oserror(monkeypatch):
+@pytest.mark.parametrize("error_type", [OSError, RuntimeError])
+def test_receive_broadcast_reports_errors(monkeypatch, error_type):
     session = ReceiveSession()
     discovery = ReceiveDiscoveryChannel(session)
 
     def fail_broadcast(*args):
         assert len(args) == 2
-        raise OSError("network unavailable")
+        raise error_type("network unavailable")
 
     monkeypatch.setattr(DiscoveryChannel, "_broadcast", fail_broadcast)
     discovery.broadcast()
@@ -56,7 +58,7 @@ def test_receive_broadcast_reports_oserror(monkeypatch):
     thread.join(timeout=1)
 
     assert not thread.is_alive()
-    assert isinstance(session.broadcast_error, OSError)
+    assert isinstance(session.broadcast_error, error_type)
 
 
 def test_receive_discovery_broadcasts_only_once(monkeypatch):
@@ -77,6 +79,7 @@ def test_receive_discovery_broadcasts_only_once(monkeypatch):
 
 def test_receive_loop_accepts_another_transfer_until_cancelled():
     session = ReceiveSession()
+    session.peer_connected.set()
     calls = []
     starts = []
     progress = []
@@ -104,4 +107,49 @@ def test_receive_loop_accepts_another_transfer_until_cancelled():
     assert starts == [True]
     assert progress == [(1, 1)]
     assert idle == [True]
+    assert session.receive_done.is_set()
+
+
+def test_receive_loop_waits_for_peer_discovery():
+    session = ReceiveSession()
+    receive_called = threading.Event()
+
+    class Receiver:
+        def receive(self, **kwargs):
+            receive_called.set()
+            session.cancel_event.set()
+
+    worker = threading.Thread(
+        target=run_receive_loop,
+        args=(Receiver(), session, "/tmp", lambda: None, lambda *_: None, lambda: None),
+        daemon=True,
+    )
+    worker.start()
+
+    assert not receive_called.wait(timeout=0.05)
+    session.peer_connected.set()
+    worker.join(timeout=1)
+
+    assert not worker.is_alive()
+    assert receive_called.is_set()
+
+
+def test_receive_loop_does_not_receive_after_broadcast_error():
+    session = ReceiveSession(broadcast_error=RuntimeError("broadcast failed"))
+    calls = []
+
+    class Receiver:
+        def receive(self, **kwargs):
+            calls.append(kwargs)
+
+    run_receive_loop(
+        Receiver(),
+        session,
+        "/tmp",
+        lambda: None,
+        lambda *_: None,
+        lambda: None,
+    )
+
+    assert calls == []
     assert session.receive_done.is_set()
