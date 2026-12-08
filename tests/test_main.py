@@ -10,6 +10,7 @@ from src.main import (
     merge_selected_paths,
     run_receive_loop,
     validate_directory_access,
+    validate_directory_writable,
 )
 
 
@@ -40,6 +41,17 @@ def test_validate_directory_access_finds_unreadable_nested_folder(tmp_path, monk
 
     with pytest.raises(PermissionError, match="storage access denied"):
         validate_directory_access(str(root))
+
+
+def test_validate_directory_access_does_not_follow_symlink_loops(tmp_path):
+    loop = tmp_path / "loop"
+    loop.symlink_to(loop)
+
+    validate_directory_access(str(tmp_path))
+
+
+def test_validate_directory_writable_accepts_writable_folder(tmp_path):
+    validate_directory_writable(str(tmp_path))
 
 
 @pytest.mark.parametrize("error_type", [OSError, RuntimeError])
