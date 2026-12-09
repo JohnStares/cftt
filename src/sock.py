@@ -360,6 +360,12 @@ class CFTT:
 					on_start()
 					files_len = int.from_bytes(self._recv_exact(conn, 4), "big")
 
+					# This just lets the receicer know the total number of files
+					# it is receiving at the begining of the tranfer.
+					# e.g. Receiving 0/12 
+					if on_progress:
+						on_progress(received, files_len)
+
 					try:
 
 						for _ in range(files_len):
