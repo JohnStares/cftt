@@ -1,5 +1,7 @@
 # CFTT
 
+![CFTT icon](cftt_icon.png)
+
 **CFTT** stands for **Custom File Transfer Tool**. The name is a little
 unusual; it was a practical choice for a personal project, not a polished
 product name.
@@ -38,6 +40,12 @@ Run the app in desktop development mode:
 ```bash
 uv run flet run
 ```
+
+On Android, the default receive folder is `/storage/emulated/0/Download/cftt`.
+The app declares Android's all-files-access permission so it can read selected
+folders and write received files there. After installing the APK, enable
+**All files access** for CFTT under Android's **Settings → Apps → Special app
+access** if Android has not already granted it.
 
 The Flet app source is in [`src/`](src/) in [`src/main.py`](src/main.py) file, with its entry point at
 [`main.py`](main.py). The file-transfer and device-discovery code is in

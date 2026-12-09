@@ -1,21 +1,94 @@
 import asyncio
+import logging
 import math
 import os
 import random
+import tempfile
 import threading
 from collections.abc import Awaitable, Callable
 from dataclasses import dataclass, field
+from typing import Any
 
 import flet as ft
 
-from src.sock import DiscoveryChannel, CFTT
+try:
+    # This import is for when it is packaged for
+    # either mobile or iOS
+    from sock import DiscoveryChannel, CFTT
+except ModuleNotFoundError as ex:
+    if ex.name != "sock":
+        raise
+    # This import is used for development
+    # when called from the main.py file in
+    # the root dir
+    from src.sock import DiscoveryChannel, CFTT
 
 
 channel = DiscoveryChannel()
 sock = CFTT()
+sender_scan_lock = threading.Lock()
 
 BLUE = ft.Colors.BLUE_600
 DESKTOP = {ft.PagePlatform.WINDOWS, ft.PagePlatform.MACOS, ft.PagePlatform.LINUX}
+ANDROID_DOWNLOADS = "/storage/emulated/0/Download"
+
+
+def merge_selected_paths(existing: list[str], selected: list[str | None]) -> list[str]:
+    known = set(existing)
+    added = []
+    for path in selected:
+        if not path:
+            continue
+        absolute_path = os.path.abspath(path)
+        if absolute_path not in known:
+            known.add(absolute_path)
+            added.append(absolute_path)
+    return added
+
+
+def validate_directory_access(directory: str) -> None:
+    with os.scandir(directory) as entries:
+        for entry in entries:
+            if entry.is_dir(follow_symlinks=False):
+                validate_directory_access(entry.path)
+            elif entry.is_file(follow_symlinks=False) and not os.access(entry.path, os.R_OK):
+                raise PermissionError(f"Cannot read file: {entry.path}")
+
+
+def validate_directory_writable(directory: str) -> None:
+    with tempfile.NamedTemporaryFile(dir=directory, prefix=".cftt-write-test-", delete=True):
+        pass
+
+
+async def run_in_daemon_thread(function: Callable[[], Any]) -> Any:
+    loop = asyncio.get_running_loop()
+    result: asyncio.Future[Any] = loop.create_future()
+
+    def run():
+        try:
+            value = function()
+        except Exception as ex:
+            loop.call_soon_threadsafe(set_exception, ex)
+        else:
+            loop.call_soon_threadsafe(set_result, value)
+
+    def set_result(value):
+        if not result.done():
+            result.set_result(value)
+
+    def set_exception(error):
+        if not result.done():
+            result.set_exception(error)
+
+    threading.Thread(target=run, daemon=True).start()
+    return await result
+
+
+async def wait_for_thread_event(event: threading.Event, timeout: float) -> bool:
+    deadline = asyncio.get_running_loop().time() + timeout
+    while not event.is_set() and asyncio.get_running_loop().time() < deadline:
+        await asyncio.sleep(0.05)
+    return event.is_set()
 
 
 # ----------------------------------------------------------------- backend glue
@@ -23,7 +96,18 @@ def stop_channel(target: DiscoveryChannel | None = None):
     try:
         (target or channel).stop()
     except Exception:
-        pass
+        logging.warning("Could not stop discovery channel", exc_info=True)
+
+
+def log_task_failure(task: asyncio.Task) -> None:
+    if task.cancelled():
+        return
+    error = task.exception()
+    if error is not None:
+        logging.error(
+            "Background send task failed",
+            exc_info=(type(error), error, error.__traceback__),
+        )
 
 
 # ----------------------------------------------------------------- state
@@ -31,6 +115,7 @@ def stop_channel(target: DiscoveryChannel | None = None):
 class ReceiveSession:
     receive_done: threading.Event = field(default_factory=threading.Event)
     cancel_event: threading.Event = field(default_factory=threading.Event)
+    peer_connected: threading.Event = field(default_factory=threading.Event)
     broadcast_error: Exception | None = None
     receive_error: Exception | None = None
     discovery: DiscoveryChannel | None = None
@@ -55,7 +140,8 @@ class ReceiveDiscoveryChannel(DiscoveryChannel):
     def _broadcast(self, pin: str | None):
         try:
             super()._broadcast(pin)
-        except OSError as ex:
+        except Exception as ex:
+            logging.exception("Receiver broadcast failed")
             self.session.broadcast_error = ex
 
 
@@ -69,6 +155,11 @@ def run_receive_loop(
 ) -> None:
     try:
         while not session.cancel_event.is_set() and session.broadcast_error is None:
+            if not session.peer_connected.wait(timeout=0.25):
+                continue
+            if session.cancel_event.is_set() or session.broadcast_error is not None:
+                break
+
             transfer_started = threading.Event()
 
             def mark_transfer_started():
@@ -88,6 +179,7 @@ def run_receive_loop(
                 session.cancel_event.wait(0.25)
     except Exception as ex:
         session.receive_error = ex
+        logging.exception("Receive listener failed")
     finally:
         session.receive_done.set()
 
@@ -105,6 +197,7 @@ class AppState:
     on_enter: object = None
     receive: ReceiveSession | None = None
     connected_device: tuple[str, int, str] | None = None
+    send_task: asyncio.Task | None = None
     sending: bool = False
     sent_files: int = 0
     send_total: int = 0
@@ -149,31 +242,49 @@ async def main(page: ft.Page):
     try:
         prefs = ft.SharedPreferences()
     except Exception:
+        logging.warning("Could not initialize shared preferences", exc_info=True)
         prefs = None
+    used_documents_fallback = False
     try:
         downloads = await ft.StoragePaths().get_downloads_directory()
-
         if downloads is None:
-            downloads = os.getcwd()
-            
+            used_documents_fallback = True
+            downloads = await ft.StoragePaths().get_application_documents_directory()
     except Exception:
+        logging.warning("Could not resolve downloads directory", exc_info=True)
+        used_documents_fallback = True
+        try:
+            downloads = await ft.StoragePaths().get_application_documents_directory()
+        except Exception:
+            logging.warning("Could not resolve application documents directory", exc_info=True)
+            downloads = os.getcwd()
+    if downloads is None:
+        logging.warning("Application documents directory is unavailable; using current directory")
         downloads = os.getcwd()
 
-    state.default_dest = os.path.join(downloads, "cftt")
+    default_downloads = (
+        ANDROID_DOWNLOADS
+        if page.platform == ft.PagePlatform.ANDROID and not used_documents_fallback
+        else downloads
+    )
+    state.default_dest = os.path.join(default_downloads, "cftt")
     saved = None
     if prefs:
         try:
             saved = await prefs.get("dest")
         except Exception:
-            pass
-    state.dest = saved or state.default_dest
+            logging.warning("Could not load saved destination folder", exc_info=True)
+    if isinstance(saved, str) and saved:
+        state.dest = saved
+    else:
+        state.dest = state.default_dest
 
     async def save_dest():
         if prefs:
             try:
                 await prefs.set("dest", state.dest)
             except Exception:
-                pass
+                logging.warning("Could not save destination folder", exc_info=True)
 
     # ---- navigation ----
     PARENT = {
@@ -262,9 +373,9 @@ async def main(page: ft.Page):
         transfer_buttons.append(button)
         return button
 
-    def appbar(title):
+    def appbar(title, route):
         return ft.AppBar(
-            leading=ft.IconButton(ft.Icons.ARROW_BACK, on_click=nav(PARENT[state.route])),
+            leading=ft.IconButton(ft.Icons.ARROW_BACK, on_click=nav(PARENT[route])),
             title=ft.Text(title),
             bgcolor=BLUE,
             color=ft.Colors.WHITE,
@@ -275,17 +386,32 @@ async def main(page: ft.Page):
     M = ft.MainAxisAlignment.CENTER
 
     async def cancel_peer_connection(route: str = "/"):
+        if state.sending:
+            page.show_dialog(
+                ft.SnackBar(
+                    content=ft.Text(
+                        "A transfer is in progress and cannot be cancelled yet. "
+                        "Wait for it to finish."
+                    )
+                )
+            )
+            return
         state.connected_device = None
         session = state.receive
         if session:
             session.cancel_event.set()
-            await asyncio.to_thread(stop_channel, session.discovery)
+            await run_in_daemon_thread(lambda: stop_channel(session.discovery))
             if not session.receive_done.is_set():
-                await asyncio.to_thread(session.receive_done.wait)
+                if not await wait_for_thread_event(session.receive_done, 5):
+                    logging.warning(
+                        "Receive session did not stop within five seconds; "
+                        "keeping its socket-owning session registered"
+                    )
             if state.monitor_task:
                 state.monitor_task.cancel()
                 state.monitor_task = None
-            state.receive = None
+            if session.receive_done.is_set():
+                state.receive = None
         state.receiving = False
         state.recv_pin = None
         await refresh_transfer_ui()
@@ -297,9 +423,10 @@ async def main(page: ft.Page):
 
     def start_peer_receiver(
         on_peer: Callable[[tuple[str, int, str]], Awaitable[None]] | None = None,
+        on_error: Callable[[Exception], Awaitable[None]] | None = None,
     ) -> ReceiveSession:
         current = state.receive
-        if current and not current.receive_done.is_set() and not current.cancel_event.is_set():
+        if current and not current.receive_done.is_set():
             return current
 
         session = ReceiveSession()
@@ -340,6 +467,7 @@ async def main(page: ft.Page):
         except Exception as ex:
             session.broadcast_error = ex
             session.receive_done.set()
+            logging.exception("Could not start receiver broadcast")
             return session
 
         threading.Thread(
@@ -350,18 +478,35 @@ async def main(page: ft.Page):
 
         async def monitor_peer():
             observed_addr = None
-            while (
-                state.receive is session
-                and not session.receive_done.is_set()
-                and not session.cancel_event.is_set()
-            ):
-                if session.broadcast_error:
+            while state.receive is session and not session.cancel_event.is_set():
+                error = session.broadcast_error or session.receive_error
+                if error is not None or session.receive_done.is_set():
+                    if error is None:
+                        error = RuntimeError("The receive listener stopped unexpectedly")
+                    logging.error("Receive session failed: %s", error)
                     session.cancel_event.set()
+                    await run_in_daemon_thread(lambda: stop_channel(session.discovery))
+                    state.connected_device = None
+                    state.receiving = False
+                    if state.receive is session:
+                        state.receive = None
+                    if on_error:
+                        await on_error(error)
+                    else:
+                        page.show_dialog(
+                            ft.SnackBar(
+                                content=ft.Text(
+                                    f"Receive connection failed: {error}"
+                                )
+                            )
+                        )
+                    await refresh_transfer_ui()
                     break
                 peer_addr = discovery.listner_addr
                 if peer_addr is not None and peer_addr != observed_addr:
                     observed_addr = peer_addr
                     state.connected_device = peer_addr
+                    session.peer_connected.set()
                     if on_peer:
                         await on_peer(peer_addr)
                     await refresh_transfer_ui()
@@ -397,7 +542,7 @@ async def main(page: ft.Page):
         if not state.connected_device:
             home_buttons.append(big_button("Receive", nav("/receive")))
         home_controls.append(
-            ft.Row(alignment=M, spacing=20, wrap=True, controls=home_buttons)
+            ft.Row(alignment=M, spacing=20, wrap=True, controls=home_buttons) #pyright: ignore
         )
         return ft.View(
             route="/",
@@ -416,6 +561,7 @@ async def main(page: ft.Page):
     # ================================================================= SEND: pick files
     def files_view():
         file_list = ft.Column(expand=True, scroll=ft.ScrollMode.AUTO, spacing=0)
+        folder_error = ft.Text(color=ft.Colors.RED_600, visible=False)
 
         async def start_sending(e):
             route = "/send/search" if state.connected_device else "/send/pin"
@@ -470,11 +616,13 @@ async def main(page: ft.Page):
             if state.failed_files:
                 state.files = list(state.failed_files)
                 state.failed_files.clear()
-            for f in picked:
-                if f.path:
-                    path = os.path.abspath(f.path)
-                    if path not in state.files:
-                        state.files.append(path)
+            paths = await run_in_daemon_thread(
+                lambda: merge_selected_paths(
+                    state.files,
+                    [file.path for file in picked],
+                )
+            )
+            state.files.extend(paths)
             refresh()
             page.update()
 
@@ -482,11 +630,23 @@ async def main(page: ft.Page):
             directory = await ft.FilePicker().get_directory_path()
             if not directory:
                 return
+
+            root = os.path.abspath(directory)
+            try:
+                await run_in_daemon_thread(
+                    lambda: validate_directory_access(root)
+                )
+            except (OSError, RecursionError) as ex:
+                folder_error.value = f"Cannot read this folder: {ex}."
+                folder_error.visible = True
+                page.update()
+                return
+
+            folder_error.visible = False
             if state.failed_files:
                 state.files = list(state.failed_files)
                 state.failed_files.clear()
 
-            root = os.path.abspath(directory)
             if root not in state.files:
                 state.files.append(root)
             refresh()
@@ -509,7 +669,7 @@ async def main(page: ft.Page):
             ]
         return ft.View(
             route="/send",
-            appbar=appbar("Select files"),
+            appbar=appbar("Select files", "/send"),
             horizontal_alignment=C,
             controls=[
                 ft.Row(
@@ -517,10 +677,17 @@ async def main(page: ft.Page):
                     wrap=True,
                     controls=[
                         ft.Button("Add files", icon=ft.Icons.ADD, on_click=add_files),
-                        ft.Button("Add folder", icon=ft.Icons.FOLDER_OPEN, on_click=add_directory),
+                        ft.Button(
+                            "Add folder",
+                            icon=ft.Icons.FOLDER_OPEN,
+                            on_click=add_directory,
+                            visible=page.platform
+                            not in {ft.PagePlatform.ANDROID, ft.PagePlatform.IOS},
+                        ),
                     ],
                 ),
                 *connection_controls,
+                folder_error,
                 file_list,
                 send_btn,
             ],
@@ -550,7 +717,7 @@ async def main(page: ft.Page):
         use_btn.on_click = use_pin
         return ft.View(
             route=route,
-            appbar=appbar(title),
+            appbar=appbar(title, route),
             vertical_alignment=M,
             horizontal_alignment=C,
             controls=[
@@ -596,7 +763,7 @@ async def main(page: ft.Page):
             width=size, height=size,
             alignment=ft.Alignment.TOP_CENTER,
             rotate=ft.Rotate(angle=0, alignment=ft.Alignment.CENTER),
-            animate_rotation=ft.Animation(1600, ft.AnimationCurve.LINEAR),
+            animate_rotation=ft.Animation(4000, ft.AnimationCurve.LINEAR),
             content=ft.Container(width=3, height=size / 2, bgcolor=ft.Colors.GREEN_ACCENT_400),
         )
 
@@ -617,6 +784,7 @@ async def main(page: ft.Page):
                 sweep,
             ],
         )
+        sweep_angle = {"value": 0.0}
 
         def add_blip():
             a = random.uniform(0, math.tau)
@@ -630,12 +798,14 @@ async def main(page: ft.Page):
             )
 
         async def spin():
-            angle = 0.0
-            while True:
-                angle += math.tau
-                sweep.rotate = ft.Rotate(angle=angle, alignment=ft.Alignment.CENTER)
+            while state.route == "/send/search":
+                sweep_angle["value"] += math.tau
+                sweep.rotate = ft.Rotate(
+                    angle=sweep_angle["value"],
+                    alignment=ft.Alignment.CENTER,
+                )
                 sweep.update()
-                await asyncio.sleep(1.6)
+                await asyncio.sleep(4)
 
         def render(*controls, text=""):
             if state.route != "/send/search":
@@ -644,20 +814,27 @@ async def main(page: ft.Page):
             body.controls = list(controls)
             page.update()
 
-        devices: dict[
-            str,
-            tuple[tuple[str, int, str], Callable[[], None]],
-        ] = {}
-        scan = {"token": None, "done": None, "devices": devices}
+        scan = {"token": None, "done": None, "devices": {}}
 
         async def retry(e=None):
+            scan["token"] = None
             done = scan["done"]
-            if done and not done.is_set():
-                render(ft.ProgressRing(), text="Finishing device scan...")
-                await asyncio.to_thread(done.wait)
+            if done and not await wait_for_thread_event(done, 21):
+                logging.warning("Previous sender scan did not stop in time")
+                render(
+                    ft.Text("The previous scan is still stopping."),
+                    scan_again_btn,
+                    text="Scan still stopping",
+                )
+                return
             state.task = asyncio.create_task(run())
 
         retry_btn = ft.Button("Retry", icon=ft.Icons.REFRESH, on_click=retry)
+        scan_again_btn = ft.Button(
+            "Scan again",
+            icon=ft.Icons.REFRESH,
+            on_click=retry,
+        )
         send_more_btn = ft.Button("Send more", icon=ft.Icons.SEND, on_click=nav("/send"))
 
         async def cancel_connection(e):
@@ -667,6 +844,11 @@ async def main(page: ft.Page):
             "Cancel connection",
             on_click=cancel_connection,
         )
+
+        async def choose_another_device(e=None):
+            state.connected_device = None
+            state.send_pin = None
+            state.task = asyncio.create_task(run())
 
         async def send_to(ip, port, files, device_name=None):
             sent_count = 0
@@ -718,7 +900,7 @@ async def main(page: ft.Page):
                 text=f"Connecting to {target}...",
             )
             try:
-                await asyncio.to_thread(
+                await run_in_daemon_thread(
                     lambda: sock.send(
                         ip=ip,
                         port=port,
@@ -733,11 +915,12 @@ async def main(page: ft.Page):
                 state.sending = False
                 await refresh_transfer_ui()
                 state.failed_files = (
-                    reported_failed_files or files[sent_count:] or list(files)
+                    reported_failed_files or list(files)
                 )
                 render(
                     ft.Text(str(ex), color=ft.Colors.RED_600),
                     retry_btn,
+                    ft.TextButton("Choose another device", on_click=choose_another_device),
                     cancel_connection_btn,
                     text="Transfer failed",
                 )
@@ -750,6 +933,10 @@ async def main(page: ft.Page):
                 render(
                     ft.Text(f"{len(state.failed_files)} file(s) could not be sent."),
                     retry_btn,
+                    ft.TextButton(
+                        "Choose another device",
+                        on_click=choose_another_device,
+                    ),
                     cancel_connection_btn,
                     text="Transfer incomplete",
                 )
@@ -772,7 +959,9 @@ async def main(page: ft.Page):
             if state.connected_device:
                 ip, port, name = state.connected_device
                 scan["token"] = None
-                asyncio.create_task(send_to(ip, port, files, name))
+                send_task = asyncio.create_task(send_to(ip, port, files, name))
+                state.send_task = send_task
+                send_task.add_done_callback(log_task_failure)
                 return
             scan_done = threading.Event()
             scan["done"] = scan_done
@@ -782,6 +971,13 @@ async def main(page: ft.Page):
             else:
                 render(radar, text="Scanning for nearby devices...")
                 spinner = asyncio.create_task(spin())
+                current_task = asyncio.current_task()
+                if current_task is not None:
+                    def stop_spinner_when_run_finishes(completed_task):
+                        if completed_task.done():
+                            spinner.cancel()
+
+                    current_task.add_done_callback(stop_spinner_when_run_finishes)
 
             def choose_device(device, announce_listener):
                 async def chosen(e):
@@ -807,14 +1003,22 @@ async def main(page: ft.Page):
 
             async def render_devices(include_retry):
                 found_devices = list(scan["devices"].values())
+                name_counts: dict[str, int] = {}
+                for device, _ in found_devices:
+                    name_counts[device[2]] = name_counts.get(device[2], 0) + 1
                 controls: list[ft.Control] = [radar]
                 for device, announce_listener in found_devices:
-                    _, _, name = device
+                    ip, port, name = device
+                    display_name = (
+                        f"{name} ({ip}:{port})"
+                        if name_counts[name] > 1
+                        else name
+                    )
                     controls.append(
                         ft.Card(
                             content=ft.ListTile(
                                 leading=ft.Icon(ft.Icons.LAPTOP),
-                                title=ft.Text(name),
+                                title=ft.Text(display_name),
                                 subtitle=ft.Text("Tap to send"),
                                 on_click=choose_device(device, announce_listener),
                             ),
@@ -830,59 +1034,73 @@ async def main(page: ft.Page):
             async def show_device(device, announce_listener):
                 if scan["token"] is not token or state.route != "/send/search":
                     return
-                _, _, name = device
-                if name in scan["devices"]:
+                key = (device[0], device[1])
+                if key in scan["devices"]:
                     return
-                scan["devices"][name] = device, announce_listener
+                scan["devices"][key] = device, announce_listener
                 add_blip()
                 await render_devices(include_retry=scan_done.is_set())
 
             def on_device_found(device, announce_listener):
                 page.run_task(show_device, device, announce_listener)
 
-            error = None
-            result = None
-
             def listen():
-                try:
-                    if pin:
-                        return channel.listen(pin=pin)
-                    return channel.listen(ldevices=on_device_found)
-                finally:
-                    scan_done.set()
+                with sender_scan_lock:
+                    try:
+                        if pin:
+                            return channel.listen(pin=pin)
+                        return channel.listen(ldevices=on_device_found)
+                    finally:
+                        scan_done.set()
 
             try:
-                result = await asyncio.to_thread(listen)
+                result = await run_in_daemon_thread(listen)
             except Exception as ex:
-                error = ex
-            finally:
                 if spinner:
                     spinner.cancel()
-
-            if scan["token"] is not token:
+                if scan["token"] is token:
+                    render(
+                        ft.Text(str(ex), color=ft.Colors.RED_600),
+                        retry_btn,
+                        text="Search failed",
+                    )
                 return
-            if error:
-                render(ft.Text(str(error), color=ft.Colors.RED_600), retry_btn, text="Search failed")
+            if scan["token"] is not token:
+                if spinner:
+                    spinner.cancel()
                 return
             if pin:
                 if not isinstance(result, tuple):
-                    render(ft.Icon(ft.Icons.SEARCH_OFF, size=64), retry_btn, text="No device found")
+                    if spinner:
+                        spinner.cancel()
+                    render(
+                        ft.Icon(ft.Icons.SEARCH_OFF, size=64),
+                        retry_btn,
+                        text="No device found",
+                    )
                     return
                 ip, port, name = result
                 state.connected_device = result
                 scan["token"] = None
-                asyncio.create_task(send_to(ip, port, files, name))
+                if spinner:
+                    spinner.cancel()
+                send_task = asyncio.create_task(send_to(ip, port, files, name))
+                state.send_task = send_task
+                send_task.add_done_callback(log_task_failure)
                 return
 
-            if not scan["devices"]:
-                render(ft.Icon(ft.Icons.SEARCH_OFF, size=64), retry_btn, text="No device found")
-                return
-            await render_devices(include_retry=True)
+            scan["token"] = None
+            if spinner:
+                spinner.cancel()
+            render(
+                scan_again_btn,
+                text="",
+            )
 
         state.on_enter = run
         return ft.View(
             route="/send/search",
-            appbar=appbar("Find device"),
+            appbar=appbar("Find device", "/send/search"),
             horizontal_alignment=C,
             controls=[ft.Container(status, padding=ft.Padding.only(top=20)), body],
         )
@@ -932,9 +1150,42 @@ async def main(page: ft.Page):
             ]
             page.update()
 
+        async def on_receive_error(error: Exception):
+            state.connected_device = None
+            state.receiving = False
+            if state.route == "/receive/session":
+                render(
+                    ft.Text(str(error), color=ft.Colors.RED_600),
+                    retry_btn,
+                    text="Receive connection failed",
+                )
+            else:
+                page.show_dialog(
+                    ft.SnackBar(
+                        content=ft.Text(f"Receive connection failed: {error}")
+                    )
+                )
+
         async def run():
-            os.makedirs(state.dest, exist_ok=True)
-            session = start_peer_receiver(on_peer_found)
+            try:
+                os.makedirs(state.dest, exist_ok=True)
+                await run_in_daemon_thread(
+                    lambda: validate_directory_writable(state.dest)
+                )
+            except OSError as ex:
+                message = f"Cannot access destination folder {state.dest}: {ex}"
+                if page.platform == ft.PagePlatform.ANDROID:
+                    message += (
+                        "\nEnable All files access for CFTT in Android Settings "
+                        "and try again."
+                    )
+                render(
+                    ft.Text(message, color=ft.Colors.RED_600),
+                    retry_btn,
+                    text="Cannot access destination folder",
+                )
+                return
+            session = start_peer_receiver(on_peer_found, on_receive_error)
             if session.broadcast_error:
                 render(
                     ft.Text(str(session.broadcast_error), color=ft.Colors.RED_600),
@@ -942,20 +1193,61 @@ async def main(page: ft.Page):
                     text="Could not start connection",
                 )
                 return
-            if state.connected_device:
-                await on_peer_found(state.connected_device)
-            else:
+            render(
+                ft.ProgressRing(),
+                ft.Text(f"Saving to: {state.dest}", size=12),
+                cancel_connection_btn,
+                text="Broadcasting — waiting for a sender",
+            )
+
+            deadline = asyncio.get_running_loop().time() + 20
+            while (
+                state.receive is session
+                and not session.cancel_event.is_set()
+                and not session.peer_connected.is_set()
+                and not session.broadcast_error
+                and asyncio.get_running_loop().time() < deadline
+            ):
+                await asyncio.sleep(0.1)
+
+            discovery = session.discovery
+            if (
+                not session.broadcast_error
+                and discovery is not None
+                and discovery.listner_addr is not None
+            ):
+                session.peer_connected.set()
+            if session.peer_connected.is_set():
+                return
+            if session.broadcast_error:
+                session.cancel_event.set()
                 render(
-                    ft.ProgressRing(),
-                    ft.Text(f"Saving to: {state.dest}", size=12),
-                    cancel_connection_btn,
-                    text="Connection active — waiting for a peer",
+                    ft.Text(str(session.broadcast_error), color=ft.Colors.RED_600),
+                    retry_btn,
+                    text="Could not start connection",
                 )
+                await run_in_daemon_thread(lambda: stop_channel(session.discovery))
+                if not await wait_for_thread_event(session.receive_done, 5):
+                    logging.warning("Receive worker did not stop after broadcast failure")
+                return
+            if session.cancel_event.is_set():
+                return
+            session.cancel_event.set()
+            render(
+                ft.Icon(ft.Icons.SEARCH_OFF, size=64),
+                retry_btn,
+                text="No sender found — try again",
+            )
+            await run_in_daemon_thread(lambda: stop_channel(session.discovery))
+            if not await wait_for_thread_event(session.receive_done, 5):
+                logging.warning("Receive worker did not stop after discovery timeout")
+            elif state.receive is session:
+                state.receive = None
 
         state.on_enter = run
         return ft.View(
             route="/receive/session",
-            appbar=appbar("Receive"),
+            appbar=appbar("Receive", "/receive/session"),
             horizontal_alignment=C,
             controls=[ft.Container(status, padding=ft.Padding.only(top=20)), body],
         )
@@ -963,28 +1255,60 @@ async def main(page: ft.Page):
     # ================================================================= SETTINGS
     def settings_view():
         path_text = ft.Text(state.dest, selectable=True)
+        destination_notice = ft.Text(
+            "The active receive session continues using its current folder. "
+            "This change applies to the next receive session.",
+            visible=bool(state.receive and not state.receive.receive_done.is_set()),
+            color=ft.Colors.AMBER_900,
+        )
 
         async def change(e):
             p = await ft.FilePicker().get_directory_path()
             if p:
+                try:
+                    await asyncio.to_thread(validate_directory_writable, p)
+                except OSError as ex:
+                    page.show_dialog(
+                        ft.SnackBar(
+                            content=ft.Text(f"Cannot write to this folder: {ex}")
+                        )
+                    )
+                    return
                 state.dest = p
                 path_text.value = p
+                destination_notice.visible = bool(
+                    state.receive and not state.receive.receive_done.is_set()
+                )
                 await save_dest()
                 page.update()
 
         async def reset(e):
+            try:
+                os.makedirs(state.default_dest, exist_ok=True)
+                await asyncio.to_thread(validate_directory_writable, state.default_dest)
+            except OSError as ex:
+                page.show_dialog(
+                    ft.SnackBar(
+                        content=ft.Text(f"Cannot write to the default folder: {ex}")
+                    )
+                )
+                return
             state.dest = state.default_dest
             path_text.value = state.dest
+            destination_notice.visible = bool(
+                state.receive and not state.receive.receive_done.is_set()
+            )
             await save_dest()
             page.update()
 
         return ft.View(
             route="/settings",
-            appbar=appbar("Settings"),
+            appbar=appbar("Settings", "/settings"),
             padding=20,
             controls=[
                 ft.Text("Destination folder", size=18, weight=ft.FontWeight.BOLD),
                 path_text,
+                destination_notice,
                 ft.Row([
                     ft.Button("Change", icon=ft.Icons.FOLDER_OPEN, on_click=change),
                     ft.TextButton("Reset to default", on_click=reset),
@@ -1039,13 +1363,16 @@ async def main(page: ft.Page):
 
         async def on_window_event(e):
             if e.type == ft.WindowEventType.CLOSE:
-                if state.receive:
-                    state.receive.cancel_event.set()
-                    await asyncio.to_thread(stop_channel, state.receive.discovery)
+                session = state.receive
+                if session:
+                    session.cancel_event.set()
+                    await run_in_daemon_thread(
+                        lambda: stop_channel(session.discovery)
+                    )
                 if state.monitor_task:
                     state.monitor_task.cancel()
                 state.connected_device = None
-                await asyncio.to_thread(stop_channel)
+                await run_in_daemon_thread(stop_channel)
                 await page.window.destroy()
 
         page.window.on_event = on_window_event

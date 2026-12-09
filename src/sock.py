@@ -5,6 +5,7 @@ import os
 from collections.abc import Callable
 from typing import Any
 from functools import partial
+import shutil
 
 class DiscoveryChannel:
 	"""
@@ -96,7 +97,8 @@ class DiscoveryChannel:
 						continue
 
 					if pin is not None:
-						addr_info = self._listen_via_pin(sock, data, pin, addr)
+						pin = self._clean_pin(pin)
+						addr_info = self._validate_pin(data, pin)
 
 						if not addr_info:
 							continue
@@ -106,7 +108,7 @@ class DiscoveryChannel:
 
 					if ldevices:
 						func = partial(snd_bc_msg, sock, msg, addr)
-						self._listen(sock, data, devices_found, ldevices, func)
+						self._add_device(data, devices_found, ldevices, func)
 
 
 				except (UnicodeDecodeError, ValueError):
@@ -128,7 +130,7 @@ class DiscoveryChannel:
 		with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as sock:
 			sock.setsockopt(socket.SOL_SOCKET, socket.SO_BROADCAST, 1)
 
-			msg = f"{self.DISCOVERY_UNIQ_ID}|{pin}|{HOST}|{self.PORT}|{HOST_NAME}" if pin is not None else \
+			msg = f"{self.DISCOVERY_UNIQ_ID}|{self._clean_pin(pin)}|{HOST}|{self.PORT}|{HOST_NAME}" if pin is not None else \
 				f"{self.DISCOVERY_UNIQ_ID}|{HOST}|{self.PORT}|{HOST_NAME}"
 
 			for i in range(10):
@@ -171,10 +173,11 @@ class DiscoveryChannel:
 			except OSError:
 				return "127.0.0.1"
 
-	def _listen_via_pin(self, sock: socket.socket, data: str, pin: str, addr: socket._RetAddress) -> tuple[str, int, str] | bool:
+	def _validate_pin(self, data: str, pin: str) -> tuple[str, int, str] | bool:
 		"""
-		Listens on a broadcast via a pin. If the pin matches, it sends an ack back to the
-		broadcaster to stop broadcasting
+		Validates the pin sent by the broadcaster.
+		If the pin matched, it returns the ip, port and broadcaster name
+		else it returns False
 
 		Returns:
 			tuple[str, int, str] | bool: A tuple of ip, port and dname that the pin matches or False
@@ -189,9 +192,9 @@ class DiscoveryChannel:
 
 		return (ip, int(port), name)
 
-	def _listen(self, sock: socket.socket, data: str, devices_found: set[str], ldevices: Callable[[tuple[str, int, str], Callable[[]]], Any], func: Callable[[]]) -> None:
+	def _add_device(self, data: str, devices_found: set[str], ldevices: Callable[[tuple[str, int, str], Callable[[]]], Any], func: Callable[[]]) -> None:
 		"""
-		Listens on a broadcast and adds found devices to a set and also sends the found
+		Adds found devices to a set and also sends the found
 		device to the UI. This enables the UI to choose which device to connect to based on the name
 		"""
 		id, ip, port, name = data.split("|")
@@ -232,6 +235,13 @@ class DiscoveryChannel:
 			except socket.timeout:
 				break
 
+	def _clean_pin(self, pin: str) -> str:
+		"""Removes | from pin if it's present"""
+		if "|" in pin:
+			pin = pin.replace("|", "")
+
+		return pin
+
 	
 
 
@@ -244,6 +254,7 @@ class CFTT:
 	transferring data over the network.
 	"""
 	CHUNK_SIZE = 128 * 1024
+	MAX_HEADER = 64 * 1024
 	OK_STATUS = b"\x00"
 	ERROR_STATUS = b"\x01"
 	DIR = b"\x10"
@@ -276,7 +287,12 @@ class CFTT:
 		failed_files: list[str] = []
 
 		with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as sock:
-			sock.connect(addr)
+			sock.settimeout(10.0)
+			try:
+				sock.connect(addr)
+			except socket.timeout:
+				raise ConnectionError("Unable to connect")
+				
 
 			total_files = len(files_path)
 			sent = 0
@@ -287,7 +303,7 @@ class CFTT:
 			for idx, file_path in enumerate(files_path):
 				try:
 					if self._is_dir(file_path):
-						self.entry_dir = os.path.basename(os.path.normpath(file_path))
+						self.entry_dir = file_path
 						self._send_dir(sock, file_path, failed_files)
 					else:
 						sock.sendall(self.FILE)
@@ -300,7 +316,14 @@ class CFTT:
 
 				except Exception:
 					failed_files.extend(files_path[idx:])
-					return
+
+					if on_failed_files is not None:
+						# Convert the failed_files to a list to remove duplicate
+						# file paths and convert back to a list before passing it
+						# to on_failed_files callback
+						on_failed_files(list(set(failed_files)))
+
+					raise
 
 		if on_failed_files is not None and len(failed_files) > 0:
 			on_failed_files(failed_files)
@@ -314,19 +337,17 @@ class CFTT:
 				the destination
 		"""
 
-		dest: str = kwargs["dest"]
+		dest: str = os.path.realpath(kwargs["dest"])
 		# Updates the UI on the progress of files that are received
 		on_progress: Callable[[int, int], Any] | None = kwargs.get("on_progress")
 		# Notifies the UI that it has started receiving files
 		on_start: Callable[[]] = kwargs["on_start"]
 
-		self.channel.broadcast()
-
 		with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as sock:
 			sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
 			sock.bind(("", self.channel.PORT))
 			sock.listen(1)
-			sock.settimeout(20.0)
+			sock.settimeout(5.0)
 
 			received = 0
 
@@ -334,8 +355,16 @@ class CFTT:
 				conn, _ = sock.accept() # Blocking
 
 				with conn:
+					conn.settimeout(5.0)
+
 					on_start()
 					files_len = int.from_bytes(self._recv_exact(conn, 4), "big")
+
+					# This just lets the receicer know the total number of files
+					# it is receiving at the begining of the tranfer.
+					# e.g. Receiving 0/12 
+					if on_progress:
+						on_progress(received, files_len)
 
 					try:
 
@@ -354,11 +383,11 @@ class CFTT:
 							if on_progress:
 								on_progress(received, files_len)
 
-					except (OSError, PermissionError, ConnectionError) as e:
+					except (OSError, PermissionError, ConnectionError, Exception):
 						# Notify the sender that a file failed so they keep
 						# record of it and maybe try resending the failed file(s) again
 						conn.sendall(self.ERROR_STATUS)
-						return
+						raise
 
 			except socket.timeout:
 				# This closes the socket if sock.accept() stays longer than 20s
@@ -366,7 +395,7 @@ class CFTT:
 				return
 			except OSError:
 				# This will be logged
-				return
+				raise
 
 	def stop(self):
 		"""A shortcut on DiscoveryChannel().stop() method"""
@@ -374,17 +403,17 @@ class CFTT:
 
 	def _send_dir(self, sock: socket.socket, path: str, failed_files: list[str]):
 		"""Recursively loop through directories to send only files"""
-		item_len = self._dir_item_len(path)
+		item_len, dirs_path, files_path = self._dir_info(path)
 
 		sock.sendall(self.DIR)
 		sock.sendall(item_len.to_bytes(4, "big"))
 
-		for entry in os.scandir(path):
-			if entry.is_dir():
-				self._send_dir(sock, entry.path, failed_files)
-			else:
-				sock.sendall(self.FILE)
-				self._send(entry.path, sock, failed_files, os.path.dirname(entry.path))
+		for fp in files_path:
+			sock.sendall(self.FILE)
+			self._send(fp, sock, failed_files, os.path.dirname(fp))
+
+		for dp in dirs_path:
+			self._send_dir(sock, dp, failed_files)
 			
 	def _send(self, file_path: str, sock: socket.socket, failed_files: list[str], full_path: str | None = None):
 		"""
@@ -407,6 +436,9 @@ class CFTT:
 		else:
 			header = self._prep_header(filename, f_size)
 
+		if len(header) > self.MAX_HEADER:
+			raise ValueError("Header too large")
+
 		sock.sendall(len(header).to_bytes(4, "big"))
 		sock.sendall(header)
 
@@ -417,11 +449,11 @@ class CFTT:
 			data = self._recv_exact(sock, 1)
 
 			if data != self.OK_STATUS:
-				failed_files.append(file_path)
+				raise Exception
 
 		except Exception:
 			failed_files.append(file_path)
-			return
+			raise
 
 	def _is_dir(self, path: str) -> bool:
 		"""
@@ -435,14 +467,23 @@ class CFTT:
 		"""
 		return os.path.isdir(path)
 
-	def _dir_item_len(self, path: str) -> int:
-		"""Return the total lenght of item in the dir"""
+	def _dir_info(self, path: str) -> tuple[int, list[str], list[str]]:
+		"""Return the total lenght of item in the dir, the sub dirs path and files path"""
 		total = 0
+		dirs_path = []
+		files_path = []
 
-		for _ in os.scandir(path):
-			total += 1
+		with os.scandir(path) as sc:
+			for entry in sc:
+				if entry.is_dir(follow_symlinks=False):
+					dirs_path.append(entry.path)
+					total += 1
 
-		return total
+				if entry.is_file(follow_symlinks=False):
+					files_path.append(entry.path)
+					total += 1
+
+			return (total, dirs_path, files_path)
 
 	def _prep_header(self, filename: str, size: int, full_path: str | None = None) -> bytes:
 		"""
@@ -464,11 +505,12 @@ class CFTT:
 			filename = filename.replace("\n", "")
 
 		if full_path is not None:
-			if self.entry_dir in full_path:
-				parts = full_path.split(self.entry_dir, 1)
+			full_path = os.path.relpath(full_path, self.entry_dir)
 
-				full_path = f"{self.entry_dir}{parts[1]}" if parts[1] != "" \
-					else self.entry_dir
+			if full_path.startswith("."):
+				full_path = os.path.basename(os.path.normpath(self.entry_dir))
+			else:
+				full_path = os.path.join(os.path.basename(os.path.normpath(self.entry_dir)), full_path)
 
 			base_dir = os.path.normpath(full_path)
 
@@ -519,13 +561,18 @@ class CFTT:
 		else:
 			filename, size = _header
 
+		dest_path = dest
+
 		if base_dir is not None:
-			dest = os.path.join(dest, base_dir)
+			base_dir = self._safe_base_dir(base_dir)
+			dest_path = os.path.realpath(os.path.join(dest, base_dir))
 
-			if not os.path.exists(dest):
-				os.makedirs(dest, exist_ok=True)
+			if not dest_path.startswith(dest + os.sep):
+				raise ValueError("Wrong destination path")
 
-		self._recv_file(conn, size, filename, dest)
+			os.makedirs(dest_path, exist_ok=True)
+
+		self._recv_file(conn, size, filename, dest_path)
 
 	def _parse_header(self, header: str, delimiter: str = "\n") -> tuple[str, int] | tuple[str, int, str]:
 		"""
@@ -553,12 +600,31 @@ class CFTT:
 
 		# The filename is rechecked to ensure that the sender didn't tamper with
 		# it from its side.
-		dest = os.path.join(dest, self._safe_filename(filename))
+		_dest = os.path.realpath(os.path.join(dest, self._safe_filename(filename)))
+
+		# Checks if the system has enough disk space
+		# to write data
+		fds = shutil.disk_usage(dest).free
+
+		if size > fds:
+			raise ValueError("Not enough space on disk.")
+
+
+		exists = True
+
+		while exists:
+			if os.path.exists(_dest) and os.path.getsize(_dest) == size:
+				# The file exists and its complete don't override
+				filename = self._add_suffix_to_filename(filename)
+				_dest = os.path.realpath(os.path.join(dest, self._safe_filename(filename)))
+				continue
+
+			exists = False
 
 		buf = bytearray(self.CHUNK_SIZE)
 		mv = memoryview(buf)
 
-		with open(dest, "wb", buffering=0) as f:
+		with open(_dest, "wb", buffering=0) as f:
 			remaining = size
 
 			try:
@@ -593,10 +659,85 @@ class CFTT:
 		name = name.rstrip("/")
 		name = os.path.basename(name)
 
-		if name in ("", ".", "..", ","):
-			raise ValueError(f"Invalid filename: {name!r}")
+		for v in ("..", ","):
+			if v in name:
+				raise ValueError(f"Invalid filename: {name!r}")
 
 		return name
+
+
+	def _safe_base_dir(self, base_dir: str) -> str:
+		"""Validates the base dir"""
+		null_byte = "\x00"
+
+		if not base_dir or null_byte in base_dir:
+			raise ValueError("Invalid base_dir")
+
+		if os.path.isabs(base_dir) or base_dir.startswith(("/", "\\")):
+			raise ValueError("Absolute base_dir not allowed")
+
+		if os.path.splitdrive(base_dir)[0]:
+			raise ValueError("Windows drive letter not allowed")
+
+		dir_segment = base_dir.replace("\\", "/").split("/")
+		safe_segment = []
+
+		for seg in dir_segment:
+			if seg in ("", ".", ".."):
+				raise ValueError(f"Invalid dir segment: {seg!r}")
+
+			safe_segment.append(seg)
+
+		return os.path.join(*safe_segment)
+
+
+	def _add_suffix_to_filename(self, filename: str) -> str:
+		"""Adds int suffix to already existing filename"""
+		parts = self._separate_ext(filename)
+		
+		if len(parts) == 1:
+			name, ext = parts[0], None
+		else:
+			name, ext = parts
+
+		if name[-1] == ")":
+			digits = ""
+			nc = -1
+
+			while True:
+				n = name[nc]
+
+				if n == "(":
+					break
+
+				if n.isdigit():
+					digits += n
+
+				nc += -1
+
+			name = name.rsplit("(", 1)[0]
+
+			name = f"{name}({int(digits[::-1]) + 1})"
+		else:
+			name = f"{name}(1)"
+
+		if ext is not None:
+			filename = f"{name}.{ext}"
+		else:
+			filename = name
+
+		return filename
+
+	def _separate_ext(self, filename: str) -> tuple[str, ...]:
+		"""Separates the filename from the extension"""
+		if "." in filename:
+			parts = tuple(filename.rsplit(".", 1))
+
+			return parts
+
+		return (filename,)
+
+
 
 
 
