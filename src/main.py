@@ -150,7 +150,7 @@ def run_receive_loop(
     session: ReceiveSession,
     dest: str,
     on_start: Callable[[], None],
-    on_progress: Callable[[int, int], None],
+    on_progress: Callable[[int, int, str], None],
     on_idle: Callable[[], None],
 ) -> None:
     try:
@@ -201,9 +201,11 @@ class AppState:
     sending: bool = False
     sent_files: int = 0
     send_total: int = 0
+    send_filename: str = ""
     receiving: bool = False
     received_files: int = 0
     receive_total: int = 0
+    receive_filename: str = ""
     progress_expanded: bool = False
     monitor_task: asyncio.Task | None = None
     receive_generation: int = 0
@@ -347,14 +349,17 @@ async def main(page: ft.Page):
         transfer_panel.visible = active and state.progress_expanded
         send_progress_text.visible = state.sending
         send_progress_bar.visible = state.sending
-        send_progress_text.value = f"Sending: {state.sent_files}/{state.send_total}"
+        send_progress_text.value = (
+            f"Sending: {state.sent_files}/{state.send_total} - {state.send_filename}"
+        )
         send_progress_bar.value = (
             state.sent_files / state.send_total if state.send_total else None
         )
         receive_progress_text.visible = state.receiving
         receive_progress_bar.visible = state.receiving
         receive_progress_text.value = (
-            f"Receiving: {state.received_files}/{state.receive_total}"
+            f"Receiving: {state.received_files}/{state.receive_total} - "
+            f"{state.receive_filename}"
         )
         receive_progress_bar.value = (
             state.received_files / state.receive_total
@@ -441,13 +446,15 @@ async def main(page: ft.Page):
             state.receiving = True
             state.received_files = 0
             state.receive_total = 0
+            state.receive_filename = ""
             state.progress_expanded = True
             page.run_task(refresh_transfer_ui)
 
-        def on_progress(received: int, total: int):
+        def on_progress(received: int, total: int, filename: str):
             state.receiving = True
             state.received_files = received
             state.receive_total = total
+            state.receive_filename = filename
             page.run_task(refresh_transfer_ui)
 
         async def finish_receive_ui(generation: int):
@@ -858,14 +865,16 @@ async def main(page: ft.Page):
             state.sending = True
             state.sent_files = 0
             state.send_total = len(files)
+            state.send_filename = ""
             await refresh_transfer_ui()
 
-            async def update_progress(sent, total):
+            async def update_progress(sent, total, filename):
                 if not progress_active or state.route != "/send/search":
                     return
                 state.sent_files = sent
                 state.send_total = total
-                status.value = f"Sending files... ({sent}/{total})"
+                state.send_filename = filename
+                status.value = f"Sending {filename}... ({sent}/{total})"
                 body.controls = [
                     ft.ProgressBar(value=sent / total if total else 0),
                     cancel_connection_btn,
@@ -885,10 +894,10 @@ async def main(page: ft.Page):
             def on_start():
                 page.run_task(update_started)
 
-            def on_progress(sent, total):
+            def on_progress(sent, total, filename):
                 nonlocal sent_count
                 sent_count = sent
-                page.run_task(update_progress, sent, total)
+                page.run_task(update_progress, sent, total, filename)
 
             def on_failed_files(failed_files):
                 reported_failed_files[:] = failed_files

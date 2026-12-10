@@ -6,6 +6,7 @@ from collections.abc import Callable
 from typing import Any
 from functools import partial
 import shutil
+import json
 
 class DiscoveryChannel:
 	"""
@@ -298,10 +299,17 @@ class CFTT:
 			sent = 0
 			on_start()
 
+			con_byte = json.dumps(files_path).encode("utf-8") # pyright: ignore
+
 			sock.sendall(total_files.to_bytes(4, "big"))
+			sock.sendall(len(con_byte).to_bytes(4, "big"))
+			sock.sendall(con_byte)
 
 			for idx, file_path in enumerate(files_path):
 				try:
+					if on_progress:
+						on_progress(sent, total_files, os.path.normpath(os.path.basename(files_path[idx])))
+
 					if self._is_dir(file_path):
 						self.entry_dir = file_path
 						self._send_dir(sock, file_path, failed_files)
@@ -312,7 +320,7 @@ class CFTT:
 					sent += 1
 
 					if on_progress:
-						on_progress(sent, total_files)
+						on_progress(sent, total_files, os.path.normpath(os.path.basename(files_path[idx])))
 
 				except Exception:
 					failed_files.extend(files_path[idx:])
@@ -359,16 +367,15 @@ class CFTT:
 
 					on_start()
 					files_len = int.from_bytes(self._recv_exact(conn, 4), "big")
-
-					# This just lets the receicer know the total number of files
-					# it is receiving at the begining of the tranfer.
-					# e.g. Receiving 0/12 
-					if on_progress:
-						on_progress(received, files_len)
+					len_files_byte = int.from_bytes(self._recv_exact(conn, 4), "big")
+					files_path = json.loads(self._recv_exact(conn, len_files_byte).decode("utf-8"))
 
 					try:
 
-						for _ in range(files_len):
+						for i in range(files_len):
+							if on_progress:
+								on_progress(received, files_len, os.path.normpath(os.path.basename(files_path[i])))
+
 							dir_or_file = self._recv_exact(conn, 1)
 
 							if dir_or_file == self.DIR:
@@ -381,7 +388,7 @@ class CFTT:
 							received += 1
 
 							if on_progress:
-								on_progress(received, files_len)
+								on_progress(received, files_len, os.path.normpath(os.path.basename(files_path[i])))
 
 					except (OSError, PermissionError, ConnectionError, Exception):
 						# Notify the sender that a file failed so they keep
