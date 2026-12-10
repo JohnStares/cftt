@@ -102,7 +102,7 @@ def test_receive_loop_accepts_another_transfer_until_cancelled():
             calls.append(kwargs)
             if len(calls) == 1:
                 kwargs["on_start"]()
-                kwargs["on_progress"](1, 1)
+                kwargs["on_progress"](1, 1, "example.txt")
             else:
                 session.cancel_event.set()
 
@@ -111,13 +111,13 @@ def test_receive_loop_accepts_another_transfer_until_cancelled():
         session,
         "/tmp",
         lambda: starts.append(True),
-        lambda received, total: progress.append((received, total)),
+        lambda received, total, filename: progress.append((received, total, filename)),
         lambda: idle.append(True),
     )
 
     assert len(calls) == 2
     assert starts == [True]
-    assert progress == [(1, 1)]
+    assert progress == [(1, 1, "example.txt")]
     assert idle == [True]
     assert session.receive_done.is_set()
 
