@@ -1,12 +1,13 @@
-import socket
-import time
-import threading
-import os
-from collections.abc import Callable
-from typing import Any
-from functools import partial
-import shutil
 import json
+import os
+import shutil
+import socket
+import threading
+import time
+from collections.abc import Callable
+from functools import partial
+from typing import Any
+
 
 class DiscoveryChannel:
 	"""
@@ -65,7 +66,7 @@ class DiscoveryChannel:
 		HOST = self._get_local_ip()
 		HOST_NAME = socket.gethostname()
 
-		msg = f"{HOST}|{self.PORT}|{HOST_NAME}|{self.DISCOVERY_UNIQ_ID}|ACK".encode("utf-8")
+		msg = f"{HOST}|{self.PORT}|{HOST_NAME}|{self.DISCOVERY_UNIQ_ID}|ACK".encode()
 
 		def snd_bc_msg(sock: socket.socket, msg: bytes, addr: str):
 			sock.sendto(msg, addr)
@@ -88,7 +89,7 @@ class DiscoveryChannel:
 
 				try:
 					data, addr = sock.recvfrom(1024)
-				except socket.timeout:
+				except TimeoutError:
 					continue
 
 				try:
@@ -233,7 +234,7 @@ class DiscoveryChannel:
 					self._event.set()
 					addr = (parts[0], int(parts[1]), parts[2])
 					return addr
-			except socket.timeout:
+			except TimeoutError:
 				break
 
 	def _clean_pin(self, pin: str) -> str:
@@ -291,7 +292,7 @@ class CFTT:
 			sock.settimeout(10.0)
 			try:
 				sock.connect(addr)
-			except socket.timeout:
+			except TimeoutError:
 				raise ConnectionError("Unable to connect")
 				
 
@@ -299,7 +300,7 @@ class CFTT:
 			sent = 0
 			on_start()
 
-			con_byte = json.dumps(files_path).encode("utf-8") # pyright: ignore
+			con_byte = json.dumps(files_path).encode()
 
 			sock.sendall(total_files.to_bytes(4, "big"))
 			sock.sendall(len(con_byte).to_bytes(4, "big"))
@@ -308,7 +309,7 @@ class CFTT:
 			for idx, file_path in enumerate(files_path):
 				try:
 					if on_progress:
-						on_progress(sent, total_files, os.path.normpath(os.path.basename(files_path[idx])))
+						on_progress(sent, total_files, os.path.normpath(os.path.basename(files_path[idx])))  # noqa: PLR1736
 
 					if self._is_dir(file_path):
 						self.entry_dir = file_path
@@ -320,7 +321,7 @@ class CFTT:
 					sent += 1
 
 					if on_progress:
-						on_progress(sent, total_files, os.path.normpath(os.path.basename(files_path[idx])))
+						on_progress(sent, total_files, os.path.normpath(os.path.basename(files_path[idx])))  # noqa: PLR1736
 
 				except Exception:
 					failed_files.extend(files_path[idx:])
@@ -396,7 +397,7 @@ class CFTT:
 						conn.sendall(self.ERROR_STATUS)
 						raise
 
-			except socket.timeout:
+			except TimeoutError:
 				# This closes the socket if sock.accept() stays longer than 20s
 				# Notice it does not affect the new socket (conn) returned by sock.accept()
 				return
@@ -456,7 +457,7 @@ class CFTT:
 			data = self._recv_exact(sock, 1)
 
 			if data != self.OK_STATUS:
-				raise Exception
+				raise ValueError("Failed File")
 
 		except Exception:
 			failed_files.append(file_path)
@@ -521,10 +522,10 @@ class CFTT:
 
 			base_dir = os.path.normpath(full_path)
 
-			header = f"{filename}\n{size}\n{base_dir}".encode("utf-8")
+			header = f"{filename}\n{size}\n{base_dir}".encode()
 
 		else:
-			header = f"{filename}\n{size}".encode("utf-8")
+			header = f"{filename}\n{size}".encode()
 
 		return header
 
@@ -536,7 +537,7 @@ class CFTT:
 			chunk = sock.recv(n - len(buf))
 
 			if not chunk:
-				raise ConnectionError(f"Connection Lost")
+				raise ConnectionError("Connection Lost")
 
 			buf.extend(chunk)
 
