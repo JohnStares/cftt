@@ -145,12 +145,12 @@ class DiscoveryChannel:
 					self._event.set() # On the 9 iteration call set to free the thread for cleaning
 
 				addr = self._get_listner_addr_info(sock)
-				
+
 				if addr is None:
 					continue
 
 				self.listner_addr = addr
-					
+
 
 	def _stop_broadcasting(self):
 		"""
@@ -200,7 +200,7 @@ class DiscoveryChannel:
 		device to the UI. This enables the UI to choose which device to connect to based on the name
 		"""
 		id, ip, port, name = data.split("|")
-		
+
 		if id != self.DISCOVERY_UNIQ_ID:
 			return
 
@@ -212,7 +212,7 @@ class DiscoveryChannel:
 
 	def _get_listner_addr_info(self, sock: socket.socket) -> tuple[str, int, str] | None:
 		ack_deadline = time.monotonic() + 2.0
-							
+
 		while time.monotonic() < ack_deadline:
 			remaining = ack_deadline - time.monotonic()
 
@@ -244,7 +244,7 @@ class DiscoveryChannel:
 
 		return pin
 
-	
+
 
 
 
@@ -281,6 +281,8 @@ class CFTT:
 		files_path: list[str] = kwargs["files"]
 		# Updates the UI on the progress of the sent files
 		on_progress: Callable[[int, int], Any] | None = kwargs.get("on_progress")
+		# Keeps updating the progress bar with almost every byte progress
+		byte_on_progress: Callable[[int, int], Any] = kwargs["byte_on_progress"]
 		# Returns failed files to the UI so retry can only send files that failed
 		on_failed_files: Callable[[list[str]], Any] | None = kwargs.get("on_failed_files")
 		# Notifies the UI that it has started sending out files
@@ -294,7 +296,7 @@ class CFTT:
 				sock.connect(addr)
 			except TimeoutError:
 				raise ConnectionError("Unable to connect")
-				
+
 
 			total_files = len(files_path)
 			sent = 0
@@ -313,10 +315,10 @@ class CFTT:
 
 					if self._is_dir(file_path):
 						self.entry_dir = file_path
-						self._send_dir(sock, file_path, failed_files)
+						self._send_dir(sock, file_path, failed_files, byte_on_progress)
 					else:
 						sock.sendall(self.FILE)
-						self._send(file_path, sock, failed_files)
+						self._send(file_path, sock, failed_files, byte_on_progress)
 
 					sent += 1
 
@@ -349,6 +351,8 @@ class CFTT:
 		dest: str = os.path.realpath(kwargs["dest"])
 		# Updates the UI on the progress of files that are received
 		on_progress: Callable[[int, int], Any] | None = kwargs.get("on_progress")
+		# Keeps updating the progress bar with almost every byte progress
+		byte_on_progress: Callable[[int, int], Any] = kwargs["byte_on_progress"]
 		# Notifies the UI that it has started receiving files
 		on_start: Callable[[]] = kwargs["on_start"]
 
@@ -380,9 +384,9 @@ class CFTT:
 							dir_or_file = self._recv_exact(conn, 1)
 
 							if dir_or_file == self.DIR:
-								self._dir_recv(conn, dest)
+								self._dir_recv(conn, dest, byte_on_progress)
 							else:
-								self._receive(conn, dest)
+								self._receive(conn, dest, byte_on_progress)
 
 							# conn.sendall(self.OK_STATUS)
 
@@ -409,7 +413,7 @@ class CFTT:
 		"""A shortcut on DiscoveryChannel().stop() method"""
 		self.channel.stop()
 
-	def _send_dir(self, sock: socket.socket, path: str, failed_files: list[str]):
+	def _send_dir(self, sock: socket.socket, path: str, failed_files: list[str], byte_on_progress: Callable[[int, int], Any]):
 		"""Recursively loop through directories to send only files"""
 		item_len, dirs_path, files_path = self._dir_info(path)
 
@@ -418,12 +422,12 @@ class CFTT:
 
 		for fp in files_path:
 			sock.sendall(self.FILE)
-			self._send(fp, sock, failed_files, os.path.dirname(fp))
+			self._send(fp, sock, failed_files, byte_on_progress,  os.path.dirname(fp))
 
 		for dp in dirs_path:
-			self._send_dir(sock, dp, failed_files)
-			
-	def _send(self, file_path: str, sock: socket.socket, failed_files: list[str], full_path: str | None = None):
+			self._send_dir(sock, dp, failed_files, byte_on_progress)
+
+	def _send(self, file_path: str, sock: socket.socket, failed_files: list[str], byte_on_progress: Callable[[int, int], Any], full_path: str | None = None):
 		"""
 		The actual method for sending files
 
@@ -432,6 +436,8 @@ class CFTT:
 			sock (socket.socket): A socket connection
 			failed_files (list[str]): A list that holds file paths that weren't sent
 				successfully
+			byte_on_progress (Callable[[int], Any]): A callable that updates the UI with little
+				progress of the data being sent
 			full_path (str | None): If the file to be sent is to be in its own dir,
 				The dir path is attached here. Helps to create the dir first before
 				writing the file to the dir. Defaults to None.
@@ -450,9 +456,25 @@ class CFTT:
 		sock.sendall(len(header).to_bytes(4, "big"))
 		sock.sendall(header)
 
+		# Number of times to call the UI on_progress func
+		on_progress_call = 10
+		# Total bytes to accumulate before calling on_progress
+		bytes2acc = (f_size / self.CHUNK_SIZE) / on_progress_call
+		# Total bytes accumulated
+		bytes_acc = 0
+
 		try:
 			with open(file_path, "rb") as f:
-				sock.sendfile(f)
+				while chunk := f.read(self.CHUNK_SIZE):
+					sock.sendall(chunk)
+
+					if bytes_acc >= bytes2acc:
+						byte_on_progress(bytes_acc, f_size)
+
+						bytes_acc = 0
+					else:
+						bytes_acc += self.CHUNK_SIZE
+
 
 			data = self._recv_exact(sock, 1)
 
@@ -543,21 +565,21 @@ class CFTT:
 
 		return bytes(buf)
 
-	def _dir_recv(self, conn: socket.socket, dest: str):
+	def _dir_recv(self, conn: socket.socket, dest: str, byte_on_progress: Callable[[int, int], Any]):
 		"""Recursively save files to a dir"""
 		dir_item_len = int.from_bytes(self._recv_exact(conn, 4), "big")
 
 		for _ in range(dir_item_len):
 			dir_or_file = self._recv_exact(conn, 1)
 			if dir_or_file == self.DIR:
-				self._dir_recv(conn, dest)
+				self._dir_recv(conn, dest, byte_on_progress)
 			else:
-				self._receive(conn, dest)
+				self._receive(conn, dest, byte_on_progress)
 
-	def _receive(self, conn: socket.socket, dest: str):
+	def _receive(self, conn: socket.socket, dest: str, byte_on_progress: Callable[[int, int], Any]):
 		"""The actual method that saves files to disk"""
 		header_len = int.from_bytes(self._recv_exact(conn, 4), "big")
-		
+
 		header = self._recv_exact(conn, header_len).decode("utf-8")
 
 		_header = self._parse_header(header)
@@ -580,7 +602,7 @@ class CFTT:
 
 			os.makedirs(dest_path, exist_ok=True)
 
-		self._recv_file(conn, size, filename, dest_path)
+		self._recv_file(conn, size, filename, dest_path, byte_on_progress)
 
 	def _parse_header(self, header: str, delimiter: str = "\n") -> tuple[str, int] | tuple[str, int, str]:
 		"""
@@ -593,7 +615,7 @@ class CFTT:
 
 		return _header[0], int(_header[1])
 
-	def _recv_file(self, conn: socket.socket, size: int, filename: str, dest):
+	def _recv_file(self, conn: socket.socket, size: int, filename: str, dest, byte_on_progress: Callable[[int, int], Any]):
 		"""
 		Similar to _recv_exact method but this time writes bytes to disk directly.
 
@@ -603,6 +625,8 @@ class CFTT:
 			filename (str): The name of the file. Data writing to disk will be saved
 				against this name
 			dest (_type_): The destination path to where the data will be saved.
+			byte_on_progress (Callable[[int], Any]): A callable that updates the UI with little
+			    progress of the data being received
 
 		"""
 
@@ -632,24 +656,34 @@ class CFTT:
 		buf = bytearray(self.CHUNK_SIZE)
 		mv = memoryview(buf)
 
+		# Number of times to call the UI on_progress func
+		on_progress_call = 10
+		# Total bytes to accumulate before calling on_progress
+		bytes2acc = (size / self.CHUNK_SIZE) / on_progress_call
+		# Total bytes accumulated
+		bytes_acc = 0
+
 		with open(_dest, "wb", buffering=0) as f:
 			remaining = size
 
-			try:
-				while remaining > 0:
-					n = conn.recv_into(mv, min(self.CHUNK_SIZE, remaining))
+			while remaining > 0:
+				n = conn.recv_into(mv, min(self.CHUNK_SIZE, remaining))
 
-					if n == 0:
-						raise ConnectionError("Connection Lost")
-					
-					f.write(mv[:n])
+				if n == 0:
+					raise ConnectionError("Connection Lost")
 
-					remaining -= n
+				f.write(mv[:n])
 
-				conn.sendall(self.OK_STATUS)
-			
-			except (OSError, PermissionError):
-				raise
+				remaining -= n
+
+				if bytes_acc >= bytes2acc:
+					byte_on_progress(bytes_acc, size)
+
+					bytes_acc = 0
+				else:
+					bytes_acc += n
+
+			conn.sendall(self.OK_STATUS)
 
 	def _safe_filename(self, filename: str):
 		"""
@@ -702,7 +736,7 @@ class CFTT:
 	def _add_suffix_to_filename(self, filename: str) -> str:
 		"""Adds int suffix to already existing filename"""
 		parts = self._separate_ext(filename)
-		
+
 		if len(parts) == 1:
 			name, ext = parts[0], None
 		else:
@@ -744,8 +778,3 @@ class CFTT:
 			return parts
 
 		return (filename,)
-
-
-
-
-

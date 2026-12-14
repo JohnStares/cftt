@@ -7,7 +7,7 @@ import tempfile
 import threading
 from collections.abc import Awaitable, Callable
 from dataclasses import dataclass, field
-from typing import Any
+from typing import Any, Protocol
 
 import flet as ft
 
@@ -145,12 +145,35 @@ class ReceiveDiscoveryChannel(DiscoveryChannel):
             self.session.broadcast_error = ex
 
 
+class ReceiveHandler(Protocol):
+    def receive(
+        self,
+        *,
+        dest: str,
+        on_start: Callable[[], None],
+        on_progress: Callable[[int, int, str], None],
+        byte_on_progress: Callable[[int, int], None],
+    ) -> None: ...
+
+
+def calculate_transfer_progress(
+    completed_files: int,
+    current_file_bytes: int,
+    current_file_total: int,
+) -> float:
+    if current_file_total <= 0:
+        return float(completed_files)
+    fraction = min(max(current_file_bytes / current_file_total, 0.0), 1.0)
+    return completed_files + fraction
+
+
 def run_receive_loop(
-    receiver: CFTT,
+    receiver: ReceiveHandler,
     session: ReceiveSession,
     dest: str,
     on_start: Callable[[], None],
     on_progress: Callable[[int, int, str], None],
+    byte_on_progress: Callable[[int, int], None],
     on_idle: Callable[[], None],
 ) -> None:
     try:
@@ -170,6 +193,7 @@ def run_receive_loop(
                 dest=dest,
                 on_start=mark_transfer_started,
                 on_progress=on_progress,
+                byte_on_progress=byte_on_progress,
             )
             if session.cancel_event.is_set():
                 break
@@ -202,10 +226,16 @@ class AppState:
     sent_files: int = 0
     send_total: int = 0
     send_filename: str = ""
+    send_progress: float = 0.0
+    send_file_bytes: int = 0
+    send_file_total: int = 0
     receiving: bool = False
     received_files: int = 0
     receive_total: int = 0
     receive_filename: str = ""
+    receive_progress: float = 0.0
+    receive_file_bytes: int = 0
+    receive_file_total: int = 0
     progress_expanded: bool = False
     monitor_task: asyncio.Task | None = None
     receive_generation: int = 0
@@ -353,7 +383,9 @@ async def main(page: ft.Page):
             f"Sending: {state.sent_files}/{state.send_total} - {state.send_filename}"
         )
         send_progress_bar.value = (
-            state.sent_files / state.send_total if state.send_total else None
+            min(state.send_progress / state.send_total, 1.0)
+            if state.send_total
+            else None
         )
         receive_progress_text.visible = state.receiving
         receive_progress_bar.visible = state.receiving
@@ -362,7 +394,7 @@ async def main(page: ft.Page):
             f"{state.receive_filename}"
         )
         receive_progress_bar.value = (
-            state.received_files / state.receive_total
+            min(state.receive_progress / state.receive_total, 1.0)
             if state.receive_total
             else None
         )
@@ -447,6 +479,9 @@ async def main(page: ft.Page):
             state.received_files = 0
             state.receive_total = 0
             state.receive_filename = ""
+            state.receive_progress = 0.0
+            state.receive_file_bytes = 0
+            state.receive_file_total = 0
             state.progress_expanded = True
             page.run_task(refresh_transfer_ui)
 
@@ -455,6 +490,21 @@ async def main(page: ft.Page):
             state.received_files = received
             state.receive_total = total
             state.receive_filename = filename
+            state.receive_progress = float(received)
+            state.receive_file_bytes = 0
+            state.receive_file_total = 0
+            page.run_task(refresh_transfer_ui)
+
+        def byte_on_progress(bytes_received: int, total_bytes: int):
+            if state.receive_file_total != total_bytes:
+                state.receive_file_bytes = 0
+                state.receive_file_total = total_bytes
+            state.receive_file_bytes += bytes_received
+            state.receive_progress = calculate_transfer_progress(
+                state.received_files,
+                state.receive_file_bytes,
+                state.receive_file_total,
+            )
             page.run_task(refresh_transfer_ui)
 
         async def finish_receive_ui(generation: int):
@@ -479,7 +529,15 @@ async def main(page: ft.Page):
 
         threading.Thread(
             target=run_receive_loop,
-            args=(receiver, session, state.dest, on_start, on_progress, on_idle),
+            args=(
+                receiver,
+                session,
+                state.dest,
+                on_start,
+                on_progress,
+                byte_on_progress,
+                on_idle,
+            ),
             daemon=True,
         ).start()
 
@@ -866,17 +924,35 @@ async def main(page: ft.Page):
             state.sent_files = 0
             state.send_total = len(files)
             state.send_filename = ""
+            state.send_progress = 0.0
+            state.send_file_bytes = 0
+            state.send_file_total = 0
             await refresh_transfer_ui()
 
             async def update_progress(sent, total, filename):
                 if not progress_active or state.route != "/send/search":
                     return
-                state.sent_files = sent
-                state.send_total = total
-                state.send_filename = filename
                 status.value = f"Sending {filename}... ({sent}/{total})"
                 body.controls = [
-                    ft.ProgressBar(value=sent / total if total else 0),
+                    ft.ProgressBar(
+                        value=min(state.send_progress / total, 1.0)
+                        if total
+                        else 0
+                    ),
+                    cancel_connection_btn,
+                ]
+                page.update()
+                await refresh_transfer_ui()
+
+            async def update_byte_progress():
+                if not progress_active or state.route != "/send/search":
+                    return
+                body.controls = [
+                    ft.ProgressBar(
+                        value=min(state.send_progress / state.send_total, 1.0)
+                        if state.send_total
+                        else 0
+                    ),
                     cancel_connection_btn,
                 ]
                 page.update()
@@ -897,7 +973,25 @@ async def main(page: ft.Page):
             def on_progress(sent, total, filename):
                 nonlocal sent_count
                 sent_count = sent
+                state.sent_files = sent
+                state.send_total = total
+                state.send_filename = filename
+                state.send_progress = float(sent)
+                state.send_file_bytes = 0
+                state.send_file_total = 0
                 page.run_task(update_progress, sent, total, filename)
+
+            def byte_on_progress(bytes_sent: int, total_bytes: int):
+                if state.send_file_total != total_bytes:
+                    state.send_file_bytes = 0
+                    state.send_file_total = total_bytes
+                state.send_file_bytes += bytes_sent
+                state.send_progress = calculate_transfer_progress(
+                    state.sent_files,
+                    state.send_file_bytes,
+                    state.send_file_total,
+                )
+                page.run_task(update_byte_progress)
 
             def on_failed_files(failed_files):
                 reported_failed_files[:] = failed_files
@@ -916,6 +1010,7 @@ async def main(page: ft.Page):
                         files=files,
                         on_start=on_start,
                         on_progress=on_progress,
+                        byte_on_progress=byte_on_progress,
                         on_failed_files=on_failed_files,
                     )
                 )

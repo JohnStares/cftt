@@ -20,7 +20,8 @@ It is still under development and has not been packaged for general use.
   panel shows sending and receiving activity until the connection is cancelled
   or the app closes.
 - Receive files and choose where they are saved.
-- Show transfer progress and retry files that did not send successfully.
+- Show per-file send and receive progress while file data is being transferred,
+  and retry files that did not send successfully.
 - Run as a Flet app, with desktop and mobile platforms as development targets.
 
 Both devices need to be on a network that allows them to communicate with each
