@@ -76,9 +76,6 @@ class DiscoveryChannel:
 
         msg = f"{HOST}|{self.PORT}|{HOST_NAME}|{self.DISCOVERY_UNIQ_ID}|ACK".encode()
 
-        def snd_bc_msg(sock: socket.socket, msg: bytes, addr: str):
-            sock.sendto(msg, addr)
-
         # Holds the list of devices found
         devices_found = set()
         with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as sock:
@@ -90,13 +87,13 @@ class DiscoveryChannel:
             while True:
                 remaining = deadline - time.monotonic()
 
-                if remaining <= 0:
-                    return None
-
-                sock.settimeout(remaining)
-
                 try:
-                    data, addr = sock.recvfrom(1024)
+                    _data = self._recv(sock, remaining)
+
+                    if _data is None:
+                        return None
+
+                    data, addr = _data
                 except TimeoutError:
                     continue
 
@@ -113,11 +110,11 @@ class DiscoveryChannel:
                         if not addr_info:
                             continue
 
-                        sock.sendto(msg, addr)
+                        self._send(sock, msg, addr)
                         return addr_info
 
                     if ldevices:
-                        func = partial(snd_bc_msg, sock, msg, addr)
+                        func = partial(self._send, sock, msg, addr)
                         self._add_device(data, devices_found, ldevices, func)
 
                 except (UnicodeDecodeError, ValueError):
@@ -149,7 +146,7 @@ class DiscoveryChannel:
                 if self._event.is_set():
                     return
 
-                sock.sendto(msg.encode("utf-8"), self.BROADCAST_ADDR)
+                self._send(sock, msg, self.BROADCAST_ADDR)
 
                 if i == 9:
                     self._event.set()  # On the 9 iteration call set to free the thread for cleaning
@@ -233,12 +230,13 @@ class DiscoveryChannel:
         while time.monotonic() < ack_deadline:
             remaining = ack_deadline - time.monotonic()
 
-            if remaining <= 0:
-                break
-
-            sock.settimeout(remaining)
             try:
-                data, _ = sock.recvfrom(1024)
+                _data = self._recv(sock, remaining)
+
+                if _data is None:
+                    break
+
+                data, _ = _data
 
                 data = data.decode()
 
@@ -261,7 +259,27 @@ class DiscoveryChannel:
 
         return pin
 
+    def _recv(
+        self, sock: socket.socket, time: float
+    ) -> tuple[bytes, socket._RetAddress] | None:
+        """Helper method for receiving data from socket"""
 
+        if time <= 0:
+            return None
+
+        sock.settimeout(time)
+
+        data, addr = sock.recvfrom(1024)
+
+        return (data, addr)
+
+    def _send(self, sock: socket.socket, msg: str | bytes, addr: socket._RetAddress):
+        """Sends data to an address"""
+
+        if isinstance(msg, str):
+            msg = msg.encode()
+
+        sock.sendto(msg, addr)
 
 class CFTT:
     """
