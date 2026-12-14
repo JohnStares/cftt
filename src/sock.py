@@ -330,8 +330,8 @@ class CFTT:
                         on_progress(
                             sent,
                             total_files,
-                            os.path.normpath(os.path.basename(files_path[idx])),
-                        )  # noqa: PLR1736
+                            os.path.normpath(os.path.basename(files_path[idx])), # noqa: PLR1736
+                        )
 
                     if self._is_dir(file_path):
                         self.entry_dir = file_path
@@ -346,8 +346,8 @@ class CFTT:
                         on_progress(
                             sent,
                             total_files,
-                            os.path.normpath(os.path.basename(files_path[idx])),
-                        )  # noqa: PLR1736
+                            os.path.normpath(os.path.basename(files_path[idx])), # noqa: PLR1736
+                        )
 
                 except Exception:
                     failed_files.extend(files_path[idx:])
