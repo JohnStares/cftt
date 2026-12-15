@@ -7,6 +7,7 @@ from sock import DiscoveryChannel
 from src.main import (
     ReceiveDiscoveryChannel,
     ReceiveSession,
+    calculate_transfer_progress,
     merge_selected_paths,
     run_receive_loop,
     validate_directory_access,
@@ -54,6 +55,12 @@ def test_validate_directory_writable_accepts_writable_folder(tmp_path):
     validate_directory_writable(str(tmp_path))
 
 
+def test_calculate_transfer_progress_advances_within_each_file():
+    assert calculate_transfer_progress(0, 100, 1000) == 0.1
+    assert calculate_transfer_progress(0, 200, 1000) == 0.2
+    assert calculate_transfer_progress(1, 100, 1000) == 1.1
+
+
 @pytest.mark.parametrize("error_type", [OSError, RuntimeError])
 def test_receive_broadcast_reports_errors(monkeypatch, error_type):
     session = ReceiveSession()
@@ -95,6 +102,7 @@ def test_receive_loop_accepts_another_transfer_until_cancelled():
     calls = []
     starts = []
     progress = []
+    byte_progress = []
     idle = []
 
     class Receiver:
@@ -102,7 +110,9 @@ def test_receive_loop_accepts_another_transfer_until_cancelled():
             calls.append(kwargs)
             if len(calls) == 1:
                 kwargs["on_start"]()
-                kwargs["on_progress"](1, 1)
+                kwargs["on_progress"](0, 1, "example.txt")
+                kwargs["byte_on_progress"](128, 1024)
+                kwargs["on_progress"](1, 1, "example.txt")
             else:
                 session.cancel_event.set()
 
@@ -111,13 +121,15 @@ def test_receive_loop_accepts_another_transfer_until_cancelled():
         session,
         "/tmp",
         lambda: starts.append(True),
-        lambda received, total: progress.append((received, total)),
+        lambda received, total, filename: progress.append((received, total, filename)),
+        lambda amount, total: byte_progress.append((amount, total)),
         lambda: idle.append(True),
     )
 
     assert len(calls) == 2
     assert starts == [True]
-    assert progress == [(1, 1)]
+    assert progress == [(0, 1, "example.txt"), (1, 1, "example.txt")]
+    assert byte_progress == [(128, 1024)]
     assert idle == [True]
     assert session.receive_done.is_set()
 
@@ -133,7 +145,15 @@ def test_receive_loop_waits_for_peer_discovery():
 
     worker = threading.Thread(
         target=run_receive_loop,
-        args=(Receiver(), session, "/tmp", lambda: None, lambda *_: None, lambda: None),
+        args=(
+            Receiver(),
+            session,
+            "/tmp",
+            lambda: None,
+            lambda *_: None,
+            lambda *_: None,
+            lambda: None,
+        ),
         daemon=True,
     )
     worker.start()
@@ -159,6 +179,7 @@ def test_receive_loop_does_not_receive_after_broadcast_error():
         session,
         "/tmp",
         lambda: None,
+        lambda *_: None,
         lambda *_: None,
         lambda: None,
     )
