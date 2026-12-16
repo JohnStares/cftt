@@ -8,6 +8,11 @@ from collections.abc import Callable
 from functools import partial
 from typing import Any
 
+try:
+    from data_sec import DataEncryption
+except ImportError:
+    from src.data_sec import DataEncryption
+
 
 class DiscoveryChannel:
     """
@@ -39,6 +44,9 @@ class DiscoveryChannel:
         self._thread = None
 
         self.listner_addr = None
+
+        self.data_enc = DataEncryption()
+        self.pri_k = None
 
     def broadcast(self, pin: str | None = None):
         """
@@ -105,11 +113,38 @@ class DiscoveryChannel:
 
                     if pin is not None:
                         pin = self._clean_pin(pin)
-                        addr_info = self._validate_pin(data, pin)
+                        addr_info = self._parse_broadcast_info(data)
 
                         if not addr_info:
                             continue
 
+                        # Send key pub key to the broadcaster
+                        self.pri_k, pub_key = self.data_enc.generate_keys()
+                        _msg = pub_key
+                        self._send(sock, _msg, addr)
+
+                        # Receive the broadcaster pub key
+                        peer_pub_key = self._recv_pub_key(sock, 2.0)
+
+                        if peer_pub_key is None:
+                            continue
+
+                        # Perform key exchange op and get enc key
+                        shared_key = self.data_enc.compute_sec(self.pri_k, peer_pub_key[0])
+                        self.enc_key = self.data_enc.fernet_comp(shared_key)
+
+                        # Encrypt the pin and send over
+                        _msg = f"{self.DISCOVERY_UNIQ_ID}|{pin}".encode()
+                        enc_msg = self.data_enc.encrypt(self.enc_key, _msg)
+                        self._send(sock, enc_msg, addr)
+
+                        # Receive an ack from broadcast
+                        ack = self._proc_ack(sock, 2.0, "ACK")
+
+                        if not ack:
+                            continue
+
+                        # Send own ip, port and name with ack
                         self._send(sock, msg, addr)
                         return addr_info
 
@@ -136,11 +171,7 @@ class DiscoveryChannel:
         with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as sock:
             sock.setsockopt(socket.SOL_SOCKET, socket.SO_BROADCAST, 1)
 
-            msg = (
-                f"{self.DISCOVERY_UNIQ_ID}|{self._clean_pin(pin)}|{HOST}|{self.PORT}|{HOST_NAME}"
-                if pin is not None
-                else f"{self.DISCOVERY_UNIQ_ID}|{HOST}|{self.PORT}|{HOST_NAME}"
-            )
+            msg = f"{self.DISCOVERY_UNIQ_ID}|{HOST}|{self.PORT}|{HOST_NAME}"
 
             for i in range(10):
                 if self._event.is_set():
@@ -151,12 +182,163 @@ class DiscoveryChannel:
                 if i == 9:
                     self._event.set()  # On the 9 iteration call set to free the thread for cleaning
 
+                if pin is not None:
+
+                    # Receive public key from listner
+                    peer_pub_key = self._recv_pub_key(sock, 2.0)
+
+                    if peer_pub_key is None:
+                        continue
+                    addr = peer_pub_key[1]
+
+                    # Send pub key to the broadcaster
+                    self.pri_k, pub_key = self.data_enc.generate_keys()
+                    _msg = pub_key
+                    self._send(sock, _msg, addr)
+
+                    # Perform key exchange op and get enc key
+                    shared_key = self.data_enc.compute_sec(self.pri_k, peer_pub_key[0])
+                    self.enc_key = self.data_enc.fernet_comp(shared_key)
+
+                    # Recevice encrpyted pin and decrypt
+                    enc_msg = self._recv_enc_pin(sock, 2.0)
+
+                    if enc_msg is None:
+                        continue
+
+                    de_msg = self.data_enc.decrypt(self.enc_key, enc_msg)
+
+                    pin_valid = self._process_recv_data(de_msg, pin)
+
+                    if not pin_valid:
+                        continue
+
+                    # Send ack to notify pin is valid
+                    _msg = f"{self.DISCOVERY_UNIQ_ID}|ACK".encode()
+                    self._send(sock, _msg, addr)
+
+                # Receieve listeners ip, port, name and an ack
                 addr = self._get_listner_addr_info(sock)
 
                 if addr is None:
                     continue
 
                 self.listner_addr = addr
+
+    def _recv_pub_key(self, sock: socket.socket, duration: float) -> tuple[bytes, socket._RetAddress] | None:
+        """
+        Handles receiving the public key. Its just a func that recv data from sock but
+        needs a name for it self to talk about the step it is taking
+
+        Args:
+            sock (socket.socket): The socket object
+            duration (float): The timeout to place on the socket
+        
+        Returns:
+            [type]: A tuple of bytes (the pub key) and the addr the pub key came from or None
+        """
+
+        data = self._alt_recv(sock, duration)
+
+        return data
+
+    def _proc_ack(self, sock: socket.socket, duration: float, comp: str) -> bool:
+        """
+        Handles processing the ack gotten from the procater. Its just a func that recv data from sock but
+        needs a name for it self to talk about the step it is taking
+        
+        Args:
+            sock (socket.socket): The socket object
+            duration (float): The timeout to place on the socket
+            comp (str): The ack data to compare with the one gotten
+                from the sock
+        
+        Returns:
+            bool: If the ack passes or not
+        """
+
+        data = self._alt_recv(sock, duration)
+
+        if data is None: return False
+
+        return self._process_recv_data(data[0], comp)
+
+
+
+    def _alt_recv(self, sock: socket.socket, duration: float) -> tuple[bytes, socket._RetAddress] | None:
+        """
+        Handles the repitative code creating deadlines and remaining on the sock and then
+        calling self._recv under the hood. Call this if you don't have the deadline and
+        remaining time obj available
+        
+        Args:
+            sock (socket.socket): The socket object
+            duration (float): The timeout to place on the socket
+        
+        Returns:
+            [type]: A tuple of bytes and return addr recv from sock or None
+        """
+        deadline = time.monotonic() + duration
+
+        while True:
+            remaining = deadline - time.monotonic()
+
+            try:
+                _data = self._recv(sock, remaining)
+
+                if _data is None:
+                    continue
+
+                return _data
+
+            except TimeoutError:
+                break
+
+
+    def _process_recv_data(self, data: bytes, comp: str) -> bool:
+        """
+        The data recv from sock, it parses if and ensures it has the
+        delivery id and then compares it with whatever there is to compare
+        
+        Args:
+            data (bytes): The data receved from sock
+            comp (str): An obj to compare the decoded data with
+        
+        Returns:
+            bool: True if it passes the id and comp check else False
+        """
+        _data = data.decode()
+
+        if self.DISCOVERY_UNIQ_ID not in _data:
+            return False
+
+        parts = _data.split("|")
+
+        if parts[0] != self.DISCOVERY_UNIQ_ID:
+            return False
+
+        return parts[1] == comp
+
+
+
+    def _recv_enc_pin(self, sock: socket.socket, duration: float) -> bytes | None:
+        """
+        Returns only the byte containing the pub key gotten from sock.
+        
+        Args:
+            sock (socket.socket): The socket object
+            duration (float): The timeout to place on the socket
+        
+        Returns:
+            [type]: The pub key
+        """
+
+        data = self._alt_recv(sock, duration)
+
+        if data is None: return None
+
+        return data[0]
+
 
     def _stop_broadcasting(self):
         """
@@ -181,21 +363,17 @@ class DiscoveryChannel:
             except OSError:
                 return "127.0.0.1"
 
-    def _validate_pin(self, data: str, pin: str) -> tuple[str, int, str] | bool:
+    def _parse_broadcast_info(self, data: str) -> tuple[str, int, str] | bool:
         """
-        Validates the pin sent by the broadcaster.
-        If the pin matched, it returns the ip, port and broadcaster name
-        else it returns False
+        Parses the data sent by the broadcaster and returns ip, port and name
 
         Returns:
-                tuple[str, int, str] | bool: A tuple of ip, port and dname that the pin matches or False
+                tuple[str, int, str] | bool: A tuple of ip, port and name else False if
+                    the discovery id doesn't match
         """
-        id, _pin, ip, port, name = data.split("|")
+        id, ip, port, name = data.split("|")
 
         if id != self.DISCOVERY_UNIQ_ID:
-            return False
-
-        if pin is not None and _pin is not None and pin != _pin:
             return False
 
         return (ip, int(port), name)
